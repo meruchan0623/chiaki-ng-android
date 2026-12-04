@@ -21,4 +21,4 @@ cd chiaki-ng-android/android
 
 ## 许可证
 
-GPL-3.0，见 `COPYING` 与 `LICENSES/`。
+AGPL-3.0，见 `COPYING` 与 `LICENSES/`。
