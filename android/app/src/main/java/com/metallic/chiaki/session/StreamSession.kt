@@ -2,7 +2,10 @@
 
 package com.metallic.chiaki.session
 
+import android.content.Context
 import android.graphics.SurfaceTexture
+import android.net.wifi.WifiManager
+import android.os.Build
 import android.view.*
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
@@ -18,7 +21,7 @@ data class StreamStateCreateError(val error: CreateError): StreamState()
 data class StreamStateQuit(val reason: QuitReason, val reasonString: String?): StreamState()
 data class StreamStateLoginPinRequest(val pinIncorrect: Boolean): StreamState()
 
-class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, val logVerbose: Boolean, val input: StreamInput)
+class StreamSession(var connectInfo: ConnectInfo, val logManager: LogManager, val logVerbose: Boolean, val input: StreamInput)
 {
 	var session: Session? = null
 		private set
@@ -29,6 +32,8 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 	val rumbleState: LiveData<RumbleEvent> get() = _rumbleState
 	private val _diagnostics = MutableLiveData<StreamDiagnosticsSnapshot>(StreamDiagnosticsSnapshot())
 	val diagnostics: LiveData<StreamDiagnosticsSnapshot> get() = _diagnostics
+	private val _uiEvent = MutableLiveData<Event?>()
+	val uiEvent: LiveData<Event?> get() = _uiEvent
 
 	val dualSenseTransport = DualSenseUsbTransport(input.context)
 	val diagnosticsTracker = StreamDiagnosticsTracker()
@@ -51,15 +56,21 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 	var audioSenderOpusCallback: ((ByteArray) -> Unit)? = null
 
 	private var audioSender: AudioSender? = null
-	private var dualSenseTriggerIntensity: Int = 0x00
 	private var micCapture: MicrophoneOpusCapture? = null
 	private var surfaceTexture: SurfaceTexture? = null
 	private var surface: Surface? = null
+	private var wifiLock: WifiManager.WifiLock? = null
 
 	init
 	{
+		dualSenseTransport.ps5TouchpadMode = connectInfo.ps5
+		input.ps5TouchpadMode = connectInfo.ps5
 		input.controllerStateChangedCallback = {
-			session?.setControllerState(it)
+			session?.setControllerStateFast(it)
+			dualSenseTransport.onTriggerInputUpdated(it.l2State, it.r2State)
+		}
+		dualSenseTransport.onUsbInputState = { usbState ->
+			input.usbDualSenseControllerState = usbState
 		}
 	}
 
@@ -104,8 +115,9 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 		targetVideoMbps: Double,
 		packetLossPercent: Double,
 		totalFramesLost: Long,
-		rttMs: Double = 0.0
-	)
+		rttMs: Double = 0.0,
+		totalPipelineDropped: Long = 0L
+	): StreamDiagnosticsSnapshot
 	{
 		val snapshot = diagnosticsTracker.recordSample(
 			nowUs = nowUs,
@@ -114,9 +126,11 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 			targetVideoMbps = targetVideoMbps,
 			packetLossPercent = packetLossPercent,
 			totalFramesLost = totalFramesLost,
-			rttMs = rttMs
+			rttMs = rttMs,
+			totalPipelineDropped = totalPipelineDropped
 		)
 		_diagnostics.postValue(snapshot)
+		return snapshot
 	}
 
 	fun putConsoleToSleepAndShutdown()
@@ -146,7 +160,7 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 
 		val coordinator = SessionShutdownCoordinator(
 			clearAdaptiveTriggers = {
-				dualSenseTransport.clearAdaptiveTriggers()
+				dualSenseTransport.stopRumbleAndClearTriggers()
 				dualSenseTransport.close()
 			},
 			stopMicrophone = {
@@ -167,8 +181,56 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 			}
 		)
 		coordinator.shutdown()
+		input.resetAllInputStates()
+		releaseWifiLowLatencyLock()
 		diagnosticsTracker.reset()
 		_state.value = StreamStateIdle
+	}
+
+	fun setSurface(newSurface: Surface?)
+	{
+		surface = newSurface
+		session?.setSurface(newSurface)
+	}
+
+	private fun acquireWifiLowLatencyLock()
+	{
+		if(wifiLock?.isHeld == true) return
+		try
+		{
+			val wm = input.context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+			@Suppress("DEPRECATION")
+			val mode = if(Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+				WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+			} else {
+				WifiManager.WIFI_MODE_FULL_HIGH_PERF
+			}
+			val lock = wm.createWifiLock(mode, "chiaki:stream_low_latency")
+			lock.setReferenceCounted(false)
+			lock.acquire()
+			wifiLock = lock
+		}
+		catch(_: Exception)
+		{
+		}
+	}
+
+	private fun releaseWifiLowLatencyLock()
+	{
+		try
+		{
+			if(wifiLock?.isHeld == true)
+				wifiLock?.release()
+		}
+		catch(_: Exception)
+		{
+		}
+		wifiLock = null
+	}
+
+	fun refreshConnectedGamepads()
+	{
+		dualSenseTransport.refreshConnectedGamepads()
 	}
 
 	fun pause()
@@ -179,13 +241,22 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 	fun resume()
 	{
 		if(session != null)
+		{
+			surface?.let { session?.setSurface(it) }
 			return
+		}
 		try
 		{
+			acquireWifiLowLatencyLock()
+			dualSenseTransport.ps5TouchpadMode = connectInfo.ps5
+			input.ps5TouchpadMode = connectInfo.ps5
+			dualSenseTransport.resetPs5Intensities()
+			dualSenseTransport.refreshConnectedGamepads()
 			dualSenseTransport.openIfAvailable()
 			val session = Session(connectInfo, logManager.createNewFile().file.absolutePath, logVerbose)
 			_state.value = StreamStateConnecting
 			session.eventCallback = this::eventCallback
+			session.setHapticsEnabled(connectInfo.enableDualsense)
 			session.start()
 			val surface = surface
 			if(surface != null)
@@ -216,7 +287,8 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 			)
 			is RumbleEvent -> {
 				dualSenseTransport.sendRumble(event.left, event.right)
-				_rumbleState.postValue(event)
+				if(_rumbleState.hasObservers())
+					_rumbleState.postValue(event)
 			}
 			is HapticsFrameEvent -> {
 				dualSenseTransport.sendHapticsPcm(event.data)
@@ -227,32 +299,25 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 					leftData = event.left,
 					rightType = event.typeRight.toByte(),
 					rightData = event.right,
-					intensity = dualSenseTriggerIntensity
+					intensity = dualSenseTransport.combinedIntensityByte
 				)
 			}
+			is HapticIntensityEvent -> {
+				dualSenseTransport.setPs5HapticIntensity(event.intensity)
+			}
 			is TriggerIntensityEvent -> {
-				dualSenseTriggerIntensity = event.intensity
+				dualSenseTransport.setPs5TriggerIntensity(event.intensity)
 			}
 			is LedColorEvent -> {
-				if(dualSenseTransport.isConnected)
-				{
-					dualSenseTransport.sendOutputReport(
-						com.metallic.chiaki.controller.DualSenseHidProtocol.buildUsbOutputReport(
-							ledRgb = Triple(event.r, event.g, event.b)
-						)
-					)
-				}
+				dualSenseTransport.sendLedColor(event.r, event.g, event.b)
 			}
 			is PlayerIndexEvent -> {
-				if(dualSenseTransport.isConnected)
-				{
-					dualSenseTransport.sendOutputReport(
-						com.metallic.chiaki.controller.DualSenseHidProtocol.buildUsbOutputReport(
-							playerLights = event.index
-						)
-					)
-				}
+				dualSenseTransport.sendPlayerIndex(event.index)
 			}
+			is KeyboardOpenEvent,
+			is KeyboardTextChangeEvent,
+			is KeyboardRemoteCloseEvent,
+			is VideoFecFailureEvent -> _uiEvent.postValue(event)
 			else -> {}
 		}
 	}

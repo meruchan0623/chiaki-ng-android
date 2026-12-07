@@ -9,6 +9,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -43,19 +44,20 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.util.Locale
 import com.metallic.chiaki.R
 import com.metallic.chiaki.render.ScaleMode
 import com.metallic.chiaki.render.ShaderConfig
 import com.metallic.chiaki.render.SharpeningMode
+import com.metallic.chiaki.render.VideoPreset
 import com.metallic.chiaki.ui.components.PsPrimaryButton
 import com.metallic.chiaki.ui.components.PsSecondaryButton
 import com.metallic.chiaki.ui.components.PsSettingDropdownRow
@@ -63,6 +65,7 @@ import com.metallic.chiaki.ui.components.PsSettingSliderRow
 import com.metallic.chiaki.ui.components.PsSettingSwitchRow
 import com.metallic.chiaki.ui.components.psFocusRing
 import com.metallic.chiaki.ui.icons.PsIcons
+import com.metallic.chiaki.ui.settings.HudVideoPresetStrip
 import com.metallic.chiaki.ui.theme.ObsidianColors
 import kotlin.math.roundToInt
 
@@ -70,11 +73,116 @@ data class StreamTelemetryStats(
     val rttMs: Int = 0,
     val packetLossPercent: Double = 0.0,
     val packetsLost: Long = 0L,
-    val bitrateMbps: Double = 15.0,
+    val bitrateMbps: Double = 0.0,
+    val measuredFps: Double = 0.0,
     val resolutionHeight: Int = 1080,
     val fps: Int = 60,
-    val codecLabel: String = "H265"
+    val codecLabel: String = "H265",
+    val zeroCopyHwc: Boolean = true,
+    val videoDecodedFrames: Long = 0L,
+    val audioXruns: Long = 0L,
+    val elapsedSeconds: Long = 0L,
+    val frameTimeMs: Double = 0.0,
+    val effectiveContentFps: Double = -1.0,
+    val targetRefreshHz: Float = 0f,
+    val displayRefreshHz: Float = 60f,
+    val refreshRatePolicy: String = "adaptive_throttle",
+    val refreshSwitchCount: Int = 0,
+    val videoStatsValid: Boolean = false,
+    val targetBitrateMbps: Double = -1.0,
+    val inputSubmitMs: Double = -1.0,
+    val localFrameWaitMs: Double = -1.0,
+    val frameArrivalFps: Double = -1.0,
+    val recentPipelineDropped: Long = 0L
 )
+
+object StreamTelemetryFormatter {
+    fun formatDuration(elapsedSeconds: Long): String {
+        val safeSeconds = elapsedSeconds.coerceAtLeast(0L)
+        val hours = safeSeconds / 3600L
+        val minutes = (safeSeconds % 3600L) / 60L
+        val seconds = safeSeconds % 60L
+        return String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
+    }
+
+    fun formatFps(fps: Double): String =
+        if (fps < 0.0) "— fps" else "${fps.roundToInt()} fps"
+
+    fun formatEffectiveContentFps(fps: Double): String =
+        if (fps < 0.0) "— fps" else "≈ ${fps.roundToInt()} fps"
+
+    fun formatBitrate(bitrateMbps: Double): String {
+        if (bitrateMbps < 0.0) return "—"
+        return if (bitrateMbps < 1.0) {
+            String.format(Locale.US, "%.1f Kbps", bitrateMbps * 1000.0)
+        } else {
+            String.format(Locale.US, "%.1f Mbps", bitrateMbps)
+        }
+    }
+
+    fun formatRtt(rttMs: Int): String =
+        if (rttMs < 0) "— ms" else "$rttMs ms"
+
+    fun formatFrameTime(frameTimeMs: Double): String =
+        if (frameTimeMs < 0.0) "— ms frm." else "${frameTimeMs.roundToInt()} ms frm."
+
+    fun formatLoss(packetLossPercent: Double): String =
+        if (packetLossPercent < 0.0) "—% loss"
+        else String.format(Locale.US, "%.1f%% loss", packetLossPercent.coerceIn(0.0, 100.0))
+
+    fun formatResolution(resolutionHeight: Int): String =
+        "${resolutionHeight.coerceAtLeast(0)}P"
+
+    fun formatInputSubmit(ms: Double): String =
+        if (ms < 0.0) "in —" else String.format(Locale.US, "in %.1fms", ms)
+
+    fun buildLines(telemetry: StreamTelemetryStats): List<String> = listOf(
+        formatDuration(telemetry.elapsedSeconds),
+        formatFps(telemetry.measuredFps),
+        formatBitrate(telemetry.bitrateMbps),
+        formatRtt(telemetry.rttMs),
+        formatFrameTime(telemetry.frameTimeMs),
+        formatLoss(telemetry.packetLossPercent),
+        formatResolution(telemetry.resolutionHeight)
+    )
+
+    fun buildDetailedLines(telemetry: StreamTelemetryStats): List<String> {
+        val fpsLine = if (telemetry.effectiveContentFps >= 0.0) {
+            "${formatFps(telemetry.measuredFps)} (${formatEffectiveContentFps(telemetry.effectiveContentFps)})"
+        } else {
+            formatFps(telemetry.measuredFps)
+        }
+        val bitrateLine = if (telemetry.targetBitrateMbps >= 0.0 && telemetry.bitrateMbps >= 0.0) {
+            "${formatBitrate(telemetry.bitrateMbps)} / ${formatBitrate(telemetry.targetBitrateMbps)}"
+        } else {
+            formatBitrate(telemetry.bitrateMbps)
+        }
+        val rttLine = if (telemetry.inputSubmitMs >= 0.0) {
+            "${formatRtt(telemetry.rttMs)} · ${formatInputSubmit(telemetry.inputSubmitMs)}"
+        } else {
+            formatRtt(telemetry.rttMs)
+        }
+        val frameLine = if (telemetry.localFrameWaitMs >= 0.0) {
+            String.format(Locale.US, "%s · wait %.1fms", formatFrameTime(telemetry.frameTimeMs), telemetry.localFrameWaitMs)
+        } else {
+            formatFrameTime(telemetry.frameTimeMs)
+        }
+        val lossLine = if (telemetry.recentPipelineDropped > 0L) {
+            "${formatLoss(telemetry.packetLossPercent)} · drop ${telemetry.recentPipelineDropped}"
+        } else {
+            formatLoss(telemetry.packetLossPercent)
+        }
+        return listOf(
+            formatDuration(telemetry.elapsedSeconds),
+            fpsLine,
+            bitrateLine,
+            rttLine,
+            frameLine,
+            lossLine,
+            formatResolution(telemetry.resolutionHeight)
+        )
+    }
+}
 
 @Composable
 fun StreamHudOverlay(
@@ -82,62 +190,42 @@ fun StreamHudOverlay(
     hasPhysicalGamepad: Boolean,
     virtualPadEnabled: Boolean,
     touchpadOnlyEnabled: Boolean,
+    micMuted: Boolean,
     shaderConfig: ShaderConfig,
-    telemetry: StreamTelemetryStats,
+    telemetry: StreamTelemetryStats = StreamTelemetryStats(),
     showDebugHud: Boolean,
     onDismiss: () -> Unit,
     onToggleVirtualPad: () -> Unit,
     onToggleTouchpadOnly: () -> Unit,
     onEnterEditLayout: () -> Unit,
     onSendPsPulse: () -> Unit,
+    onToggleMic: () -> Unit,
+    onRefreshIdr: () -> Unit,
+    onEnterPip: () -> Unit,
     onUpdateShader: (ShaderConfig) -> Unit,
     onToggleDebugHud: (Boolean) -> Unit,
-    onRequestQuit: () -> Unit
+    onRequestQuit: () -> Unit,
+    videoPresets: List<VideoPreset> = emptyList(),
+    activeVideoPresetId: String = "",
+    isVideoPresetDirty: Boolean = false,
+    onSelectVideoPreset: (VideoPreset) -> Unit = {},
+    onSaveNewVideoPreset: (String) -> Unit = {},
+    telemetryProvider: (() -> StreamTelemetryStats)? = null,
+    controllerStatusLabel: String? = null
 ) {
     var visualAdjustExpanded by remember { mutableStateOf(false) }
+    val readTelemetry: () -> StreamTelemetryStats = { telemetryProvider?.invoke() ?: telemetry }
 
     Box(modifier = Modifier.fillMaxSize().navigationBarsPadding()) {
-        // Ultra-compact borderless desktop-grade telemetry strip in top-right black bar (default ON)
+        // Compact UU Remote-style translucent monospace telemetry card in top-right (default ON)
         if (showDebugHud) {
-            Column(
+            UuStyleTelemetryCard(
+                readTelemetry = readTelemetry,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .displayCutoutPadding()
-                    .padding(top = if (virtualPadEnabled) 84.dp else 28.dp, end = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-                horizontalAlignment = Alignment.End
-            ) {
-                TelemetryBadgeRow(
-                    icon = PsIcons.Latency,
-                    value = "${telemetry.rttMs}ms",
-                    tint = (if (telemetry.rttMs <= 30) ObsidianColors.FocusRing else ObsidianColors.Warning).copy(alpha = 0.85f)
-                )
-                TelemetryBadgeRow(
-                    icon = PsIcons.PacketLoss,
-                    value = String.format("%.1f%%", telemetry.packetLossPercent),
-                    tint = (if (telemetry.packetLossPercent < 1.0) ObsidianColors.Success else ObsidianColors.Error).copy(alpha = 0.85f)
-                )
-                TelemetryBadgeRow(
-                    icon = PsIcons.Close,
-                    value = "${telemetry.packetsLost} drop",
-                    tint = (if (telemetry.packetsLost == 0L) ObsidianColors.TextSecondary else ObsidianColors.Warning).copy(alpha = 0.82f)
-                )
-                TelemetryBadgeRow(
-                    icon = PsIcons.Bitrate,
-                    value = String.format("%.1fM", telemetry.bitrateMbps),
-                    tint = ObsidianColors.TextPrimary.copy(alpha = 0.82f)
-                )
-                TelemetryBadgeRow(
-                    icon = PsIcons.Display,
-                    value = "${telemetry.resolutionHeight}p·${telemetry.fps}",
-                    tint = ObsidianColors.TextSecondary.copy(alpha = 0.82f)
-                )
-                TelemetryBadgeRow(
-                    icon = PsIcons.Shader,
-                    value = telemetry.codecLabel,
-                    tint = ObsidianColors.PrimaryBright.copy(alpha = 0.82f)
-                )
-            }
+                    .padding(top = if (virtualPadEnabled) 84.dp else 28.dp, end = 12.dp)
+            )
         }
 
         // Tap outside the floating card to dismiss the quick menu
@@ -170,7 +258,7 @@ fun StreamHudOverlay(
                 shape = RoundedCornerShape(20.dp),
                 border = BorderStroke(1.dp, ObsidianColors.Outline.copy(alpha = 0.75f)),
                 modifier = Modifier
-                    .widthIn(min = 320.dp, max = 560.dp)
+                    .widthIn(min = 320.dp, max = 720.dp)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
@@ -181,14 +269,19 @@ fun StreamHudOverlay(
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     // Subtle 10.sp auto status line
-                    Text(
-                        text = stringResource(
+                    val statusText = if (hasPhysicalGamepad && !controllerStatusLabel.isNullOrBlank()) {
+                        stringResource(R.string.stream_status_named_gamepad_auto_mic, controllerStatusLabel)
+                    } else {
+                        stringResource(
                             if (hasPhysicalGamepad) {
                                 R.string.stream_status_gamepad_auto_mic
                             } else {
                                 R.string.stream_status_touch_auto_mic
                             }
-                        ),
+                        )
+                    }
+                    Text(
+                        text = statusText,
                         style = TextStyle(fontSize = 10.sp, lineHeight = 13.sp),
                         color = ObsidianColors.TextSecondary
                     )
@@ -197,6 +290,7 @@ fun StreamHudOverlay(
 
                     // Compact horizontal main action bar
                     Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -238,6 +332,27 @@ fun StreamHudOverlay(
                             label = "PS",
                             active = false,
                             onClick = onSendPsPulse
+                        )
+
+                        QuickMenuPill(
+                            icon = PsIcons.Mic,
+                            label = if (micMuted) "静音" else "麦克风",
+                            active = !micMuted,
+                            onClick = onToggleMic
+                        )
+
+                        QuickMenuPill(
+                            icon = null,
+                            label = "IDR",
+                            active = false,
+                            onClick = onRefreshIdr
+                        )
+
+                        QuickMenuPill(
+                            icon = null,
+                            label = "小窗",
+                            active = false,
+                            onClick = onEnterPip
                         )
 
                         // Compact 32.dp dark-red outlined Disconnect pill
@@ -293,6 +408,31 @@ fun StreamHudOverlay(
                                 color = ObsidianColors.Outline.copy(alpha = 0.55f)
                             )
 
+                            if (videoPresets.isNotEmpty()) {
+                                HudVideoPresetStrip(
+                                    presets = videoPresets,
+                                    activePresetId = activeVideoPresetId,
+                                    isDirty = isVideoPresetDirty,
+                                    onSelectPreset = onSelectVideoPreset,
+                                    onSaveAsNew = onSaveNewVideoPreset
+                                )
+                            }
+
+                            val currentTelemetry = readTelemetry()
+                            Text(
+                                text = String.format(
+                                    Locale.US,
+                                    "动态刷新率：%s · 内容 %s · 目标 %.0f Hz · 屏幕 %.0f Hz · 切频 %d 次",
+                                    currentTelemetry.refreshRatePolicy,
+                                    StreamTelemetryFormatter.formatEffectiveContentFps(currentTelemetry.effectiveContentFps),
+                                    if (currentTelemetry.targetRefreshHz > 0f) currentTelemetry.targetRefreshHz else currentTelemetry.displayRefreshHz,
+                                    currentTelemetry.displayRefreshHz,
+                                    currentTelemetry.refreshSwitchCount
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ObsidianColors.TextSecondary
+                            )
+
                             val scaleOptions = listOf(
                                 ScaleMode.FIT to stringResource(R.string.scale_mode_fit),
                                 ScaleMode.ZOOM_TO_FILL to stringResource(R.string.scale_mode_zoom_to_fill),
@@ -318,7 +458,8 @@ fun StreamHudOverlay(
                             val sharpenOptions = listOf(
                                 SharpeningMode.OFF to stringResource(R.string.sharpen_mode_off),
                                 SharpeningMode.CAS to stringResource(R.string.sharpen_mode_cas),
-                                SharpeningMode.RCAS to stringResource(R.string.sharpen_mode_rcas)
+                                SharpeningMode.RCAS to stringResource(R.string.sharpen_mode_rcas),
+                                SharpeningMode.FSR to stringResource(R.string.sharpen_mode_fsr)
                             )
                             PsSettingDropdownRow(
                                 title = stringResource(R.string.settings_sharpening_mode),
@@ -397,35 +538,52 @@ private fun QuickMenuPill(
 }
 
 @Composable
-private fun TelemetryBadgeRow(
-    icon: ImageVector,
-    value: String,
-    tint: Color
+private fun UuStyleTelemetryCard(
+    readTelemetry: () -> StreamTelemetryStats,
+    modifier: Modifier = Modifier
 ) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.End)
+    val telemetry = readTelemetry()
+    val lines = remember(
+        telemetry.elapsedSeconds,
+        telemetry.measuredFps,
+        telemetry.effectiveContentFps,
+        telemetry.bitrateMbps,
+        telemetry.targetBitrateMbps,
+        telemetry.rttMs,
+        telemetry.inputSubmitMs,
+        telemetry.frameTimeMs,
+        telemetry.localFrameWaitMs,
+        telemetry.packetLossPercent,
+        telemetry.recentPipelineDropped,
+        telemetry.resolutionHeight
     ) {
-        Text(
-            text = value,
-            style = TextStyle(
-                fontFamily = FontFamily.Monospace,
-                fontSize = 9.sp,
-                lineHeight = 10.5.sp,
-                shadow = Shadow(
-                    color = Color.Black.copy(alpha = 0.85f),
-                    offset = Offset(1f, 1f),
-                    blurRadius = 2f
+        StreamTelemetryFormatter.buildDetailedLines(telemetry)
+    }
+
+    Surface(
+        modifier = modifier,
+        color = Color.Black.copy(alpha = 0.68f),
+        shape = RoundedCornerShape(8.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(1.5.dp),
+            horizontalAlignment = Alignment.Start
+        ) {
+            lines.forEach { line ->
+                Text(
+                    text = line,
+                    style = TextStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 10.sp,
+                        lineHeight = 12.5.sp,
+                        fontFeatureSettings = "tnum"
+                    ),
+                    color = Color(0xFFE0E0E0)
                 )
-            ),
-            color = tint
-        )
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = tint,
-            modifier = Modifier.size(10.dp)
-        )
+            }
+        }
     }
 }
 
@@ -464,6 +622,57 @@ fun StreamQuitDialog(
             }
         },
         confirmButton = {},
+        dismissButton = {
+            PsSecondaryButton(
+                text = stringResource(R.string.action_cancel),
+                onClick = onDismiss
+            )
+        }
+    )
+}
+
+@Composable
+fun RemoteKeyboardDialog(
+    initialText: String,
+    onDismiss: () -> Unit,
+    onTextChanged: (String) -> Unit,
+    onAccept: (String) -> Unit
+) {
+    var text by remember(initialText) { mutableStateOf(initialText) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ObsidianColors.Surface,
+        title = {
+            Text(
+                text = "主机键盘输入",
+                color = ObsidianColors.TextPrimary
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "输入文本将实时同步至 PlayStation 文本框",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ObsidianColors.TextSecondary
+                )
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = {
+                        text = it
+                        onTextChanged(it)
+                    },
+                    singleLine = false,
+                    placeholder = { Text("输入内容…", color = Color.Gray) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            PsPrimaryButton(
+                text = "确认发送",
+                onClick = { onAccept(text) }
+            )
+        },
         dismissButton = {
             PsSecondaryButton(
                 text = stringResource(R.string.action_cancel),

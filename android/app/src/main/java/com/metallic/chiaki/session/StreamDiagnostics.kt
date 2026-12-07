@@ -5,6 +5,72 @@ package com.metallic.chiaki.session
 import java.util.ArrayDeque
 
 /**
+ * Packet-weighted rolling packet loss percentage over cumulative received/lost counters.
+ */
+class RollingPacketLossWindow(
+	private val windowMs: Long = DEFAULT_WINDOW_MS
+) {
+	companion object {
+		const val DEFAULT_WINDOW_MS = 5_000L
+	}
+
+	private data class DeltaSample(val timestampMs: Long, val received: Long, val lost: Long)
+
+	private val samples = ArrayDeque<DeltaSample>()
+	private var lastReceived: Long? = null
+	private var lastLost: Long? = null
+	private var windowReceived = 0L
+	private var windowLost = 0L
+
+	fun recordTotals(nowMs: Long, totalReceived: Long, totalLost: Long): Double {
+		val safeReceived = totalReceived.coerceAtLeast(0L)
+		val safeLost = totalLost.coerceAtLeast(0L)
+		val prevReceived = lastReceived
+		val prevLost = lastLost
+		if (prevReceived != null && prevLost != null && (safeReceived < prevReceived || safeLost < prevLost)) {
+			reset()
+		}
+
+		val baseReceived = lastReceived
+		val baseLost = lastLost
+		val deltaReceived = if (baseReceived != null) (safeReceived - baseReceived).coerceAtLeast(0L) else safeReceived
+		val deltaLost = if (baseLost != null) (safeLost - baseLost).coerceAtLeast(0L) else safeLost
+		lastReceived = safeReceived
+		lastLost = safeLost
+
+		prune(nowMs)
+		if (deltaReceived > 0L || deltaLost > 0L) {
+			samples.addLast(DeltaSample(nowMs, deltaReceived, deltaLost))
+			windowReceived += deltaReceived
+			windowLost += deltaLost
+		}
+
+		val total = windowReceived + windowLost
+		return if (total > 0L) {
+			(windowLost * 100.0 / total).coerceIn(0.0, 100.0)
+		} else {
+			0.0
+		}
+	}
+
+	fun reset() {
+		samples.clear()
+		lastReceived = null
+		lastLost = null
+		windowReceived = 0L
+		windowLost = 0L
+	}
+
+	private fun prune(nowMs: Long) {
+		while (samples.isNotEmpty() && nowMs - samples.peekFirst()!!.timestampMs > windowMs) {
+			val expired = samples.removeFirst()
+			windowReceived -= expired.received
+			windowLost -= expired.lost
+		}
+	}
+}
+
+/**
  * 60-second rolling window average (ported from packet_loss_60s in gui/src/streamsession.cpp).
  */
 class RollingAverage60s(
@@ -97,7 +163,8 @@ data class StreamDiagnosticsSnapshot(
 	val recentPacketLossPercent: Double = 0.0,
 	val recentFramesLost: Long = 0L,
 	val rttMs: Double = 0.0,
-	val sampleTimestampUs: Long = 0L
+	val sampleTimestampUs: Long = 0L,
+	val recentPipelineDropped: Long = 0L
 )
 
 /**
@@ -107,6 +174,7 @@ class StreamDiagnosticsTracker {
 	private val packetLoss60s = RollingAverage60s()
 	private val rtt60s = RollingAverage60s()
 	private val framesLost60s = RollingCounter60s()
+	private val pipelineDropped60s = RollingCounter60s()
 
 	var latestSnapshot: StreamDiagnosticsSnapshot = StreamDiagnosticsSnapshot()
 		private set
@@ -118,10 +186,12 @@ class StreamDiagnosticsTracker {
 		targetVideoMbps: Double,
 		packetLossPercent: Double,
 		totalFramesLost: Long,
-		rttMs: Double = 0.0
+		rttMs: Double = 0.0,
+		totalPipelineDropped: Long = 0L
 	): StreamDiagnosticsSnapshot {
 		packetLoss60s.record(nowUs, packetLossPercent)
 		framesLost60s.recordTotal(nowUs, totalFramesLost)
+		pipelineDropped60s.recordTotal(nowUs, totalPipelineDropped)
 		if (rttMs >= 0.0) {
 			rtt60s.record(nowUs, rttMs)
 		}
@@ -132,7 +202,8 @@ class StreamDiagnosticsTracker {
 			recentPacketLossPercent = packetLoss60s.average(nowUs),
 			recentFramesLost = framesLost60s.sum(nowUs),
 			rttMs = rtt60s.average(nowUs),
-			sampleTimestampUs = nowUs
+			sampleTimestampUs = nowUs,
+			recentPipelineDropped = pipelineDropped60s.sum(nowUs)
 		)
 		return latestSnapshot
 	}
@@ -141,6 +212,7 @@ class StreamDiagnosticsTracker {
 		packetLoss60s.reset()
 		rtt60s.reset()
 		framesLost60s.reset()
+		pipelineDropped60s.reset()
 		latestSnapshot = StreamDiagnosticsSnapshot()
 	}
 }
