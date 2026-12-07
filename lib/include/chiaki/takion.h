@@ -187,6 +187,17 @@ typedef struct chiaki_takion_t
 	ChiakiKeyState key_state;
 
 	bool enable_dualsense;
+
+	uint8_t *packet_pool_mem;
+	uint16_t *packet_pool_free;
+	size_t packet_pool_free_top;
+	size_t packet_pool_slots;
+	size_t packet_pool_slot_size;
+
+	void *av_entry_pool_mem;
+	uint16_t *av_entry_pool_free;
+	size_t av_entry_pool_free_top;
+	size_t av_entry_pool_slots;
 } ChiakiTakion;
 
 

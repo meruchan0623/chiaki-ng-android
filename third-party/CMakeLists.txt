@@ -32,10 +32,25 @@ if(NOT CHIAKI_USE_SYSTEM_JERASURE)
 			gf-complete/src/gf_general.c
 			gf-complete/src/gf_cpu.c)
 
-	# TODO: support NEON
+	set(GF_COMPLETE_NEON_ENABLED OFF)
+	if((DEFINED ANDROID_ABI AND ANDROID_ABI STREQUAL "arm64-v8a") OR (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$"))
+		list(APPEND GF_COMPLETE_SOURCE
+				gf-complete/src/neon/gf_w4_neon.c
+				gf-complete/src/neon/gf_w8_neon.c
+				gf-complete/src/neon/gf_w16_neon.c
+				gf-complete/src/neon/gf_w32_neon.c
+				gf-complete/src/neon/gf_w64_neon.c)
+		set(GF_COMPLETE_NEON_ENABLED ON)
+	endif()
 
 	add_library(gf_complete STATIC ${GF_COMPLETE_SOURCE})
 	target_include_directories(gf_complete PUBLIC gf-complete/include)
+	if(GF_COMPLETE_NEON_ENABLED)
+		target_compile_definitions(gf_complete PRIVATE ARM_NEON=1 ARCH_AARCH64=1)
+	endif()
+	if(CMAKE_C_COMPILER_ID STREQUAL GNU OR CMAKE_C_COMPILER_ID STREQUAL Clang)
+		target_compile_options(gf_complete PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:-O3>)
+	endif()
 
 	##################
 	# jerasure
@@ -51,6 +66,9 @@ if(NOT CHIAKI_USE_SYSTEM_JERASURE)
 	add_library(jerasure STATIC ${JERASURE_SOURCE})
 	target_include_directories(jerasure PUBLIC jerasure/include)
 	target_link_libraries(jerasure gf_complete)
+	if(CMAKE_C_COMPILER_ID STREQUAL GNU OR CMAKE_C_COMPILER_ID STREQUAL Clang)
+		target_compile_options(jerasure PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:-O3>)
+	endif()
 
 	add_library(Jerasure::Jerasure ALIAS jerasure)
 endif()

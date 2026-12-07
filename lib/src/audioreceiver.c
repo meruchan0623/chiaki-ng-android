@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 
 #include <chiaki/audioreceiver.h>
+#include <chiaki/runtime_tuning.h>
 #include <chiaki/session.h>
 
 #include <stdlib.h>
@@ -135,7 +136,7 @@ CHIAKI_EXPORT void chiaki_audio_receiver_av_packet(ChiakiAudioReceiver *audio_re
 	}
 
 	if(audio_receiver->packet_stats)
-		chiaki_packet_stats_push_seq(audio_receiver->packet_stats, packet->frame_index);
+		chiaki_packet_stats_push_seq_count(audio_receiver->packet_stats, packet->frame_index, source_units_count);
 }
 
 static void chiaki_audio_receiver_frame(ChiakiAudioReceiver *audio_receiver, ChiakiSeqNum16 frame_index, bool is_haptics, uint8_t *buf, size_t buf_size)
@@ -187,7 +188,13 @@ static void chiaki_audio_receiver_frame(ChiakiAudioReceiver *audio_receiver, Chi
 			buf_size = 0;
 		}
 
-		if(!audio_receiver->playback_started && audio_receiver->jitter_buffer_count >= CHIAKI_AUDIO_JITTER_PREFILL)
+		uint32_t prefill = (uint32_t)chiaki_runtime_tuning_get_audio_prefill_frames();
+		if(prefill < 1)
+			prefill = 1;
+		if(prefill > CHIAKI_AUDIO_JITTER_BUFFER_SIZE - 1)
+			prefill = CHIAKI_AUDIO_JITTER_BUFFER_SIZE - 1;
+
+		if(!audio_receiver->playback_started && audio_receiver->jitter_buffer_count >= prefill)
 		{
 			int oldest = chiaki_audio_receiver_find_oldest_audio_slot(audio_receiver);
 			if(oldest >= 0)
@@ -224,9 +231,9 @@ static void chiaki_audio_receiver_frame(ChiakiAudioReceiver *audio_receiver, Chi
 				bool can_conceal_loss = false;
 				if(newer_audio_buffered && newest >= 0)
 				{
-					if(audio_receiver->jitter_buffer_count >= CHIAKI_AUDIO_JITTER_PREFILL)
+					if(audio_receiver->jitter_buffer_count >= prefill)
 					{
-						ChiakiSeqNum16 required_lookahead = audio_receiver->next_frame_index + CHIAKI_AUDIO_JITTER_PREFILL;
+						ChiakiSeqNum16 required_lookahead = audio_receiver->next_frame_index + (ChiakiSeqNum16)prefill;
 						can_conceal_loss = chiaki_seq_num_16_gt(audio_receiver->jitter_buffer[newest].frame_index, required_lookahead - 1);
 					}
 					else

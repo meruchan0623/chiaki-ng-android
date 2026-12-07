@@ -5,6 +5,7 @@
 #include <chiaki/random.h>
 #include <chiaki/time.h>
 
+#include <stdio.h>
 #include <string.h>
 #include <assert.h>
 
@@ -54,9 +55,99 @@ typedef enum {
 	STATE_EXPECT_CLIENT_MTU_COMMAND
 } SenkushaState;
 
+#define SENKUSHA_MTU_CACHE_SIZE 8
+#define SENKUSHA_MTU_CACHE_TTL_MS (30ULL * 60ULL * 1000ULL)
+
+typedef struct senkusha_mtu_cache_entry_t
+{
+	char peer_ip[64];
+	uint32_t mtu_in;
+	uint32_t mtu_out;
+	uint64_t updated_ms;
+	bool valid;
+} SenkushaMtuCacheEntry;
+
+static ChiakiMutex g_mtu_cache_mutex;
+static bool g_mtu_cache_mutex_init = false;
+static SenkushaMtuCacheEntry g_mtu_cache[SENKUSHA_MTU_CACHE_SIZE];
+
+static bool senkusha_extract_peer_ip(ChiakiSession *session, char *out_ip, size_t out_ip_size)
+{
+	if(!session || !session->connect_info.host_addrinfo_selected || !out_ip || out_ip_size == 0)
+		return false;
+	struct addrinfo *ai = session->connect_info.host_addrinfo_selected;
+	return getnameinfo(ai->ai_addr, (socklen_t)ai->ai_addrlen, out_ip, (socklen_t)out_ip_size, NULL, 0, NI_NUMERICHOST) == 0;
+}
+
+static bool senkusha_mtu_cache_lookup(const char *peer_ip, uint32_t *mtu_in_out, uint32_t *mtu_out_out)
+{
+	if(!peer_ip || !peer_ip[0] || !g_mtu_cache_mutex_init)
+		return false;
+	uint64_t now_ms = chiaki_time_now_monotonic_ms();
+	chiaki_mutex_lock(&g_mtu_cache_mutex);
+	for(size_t i = 0; i < SENKUSHA_MTU_CACHE_SIZE; i++)
+	{
+		if(g_mtu_cache[i].valid && strcmp(g_mtu_cache[i].peer_ip, peer_ip) == 0)
+		{
+			if(now_ms - g_mtu_cache[i].updated_ms <= SENKUSHA_MTU_CACHE_TTL_MS)
+			{
+				*mtu_in_out = g_mtu_cache[i].mtu_in;
+				*mtu_out_out = g_mtu_cache[i].mtu_out;
+				chiaki_mutex_unlock(&g_mtu_cache_mutex);
+				return true;
+			}
+			g_mtu_cache[i].valid = false;
+		}
+	}
+	chiaki_mutex_unlock(&g_mtu_cache_mutex);
+	return false;
+}
+
+static void senkusha_mtu_cache_store(const char *peer_ip, uint32_t mtu_in, uint32_t mtu_out)
+{
+	if(!peer_ip || !peer_ip[0])
+		return;
+	if(!g_mtu_cache_mutex_init)
+	{
+		if(chiaki_mutex_init(&g_mtu_cache_mutex, false) == CHIAKI_ERR_SUCCESS)
+			g_mtu_cache_mutex_init = true;
+		else
+			return;
+	}
+	uint64_t now_ms = chiaki_time_now_monotonic_ms();
+	chiaki_mutex_lock(&g_mtu_cache_mutex);
+	size_t target = 0;
+	uint64_t oldest_ms = UINT64_MAX;
+	for(size_t i = 0; i < SENKUSHA_MTU_CACHE_SIZE; i++)
+	{
+		if(g_mtu_cache[i].valid && strcmp(g_mtu_cache[i].peer_ip, peer_ip) == 0)
+		{
+			target = i;
+			break;
+		}
+		if(!g_mtu_cache[i].valid)
+		{
+			target = i;
+			oldest_ms = 0;
+			break;
+		}
+		if(g_mtu_cache[i].updated_ms < oldest_ms)
+		{
+			oldest_ms = g_mtu_cache[i].updated_ms;
+			target = i;
+		}
+	}
+	snprintf(g_mtu_cache[target].peer_ip, sizeof(g_mtu_cache[target].peer_ip), "%s", peer_ip);
+	g_mtu_cache[target].mtu_in = mtu_in;
+	g_mtu_cache[target].mtu_out = mtu_out;
+	g_mtu_cache[target].updated_ms = now_ms;
+	g_mtu_cache[target].valid = true;
+	chiaki_mutex_unlock(&g_mtu_cache_mutex);
+}
+
 static ChiakiErrorCode senkusha_run_rtt_test(ChiakiSenkusha *senkusha, uint16_t ping_test_index, uint16_t ping_count, uint64_t *rtt_us);
-static ChiakiErrorCode senkusha_run_mtu_in_test(ChiakiSenkusha *senkusha, uint32_t min, uint32_t max, uint32_t retries, uint64_t timeout_ms, uint32_t *mtu);
-static ChiakiErrorCode senkusha_run_mtu_out_test(ChiakiSenkusha *senkusha, uint32_t mtu_in, uint32_t min, uint32_t max, uint32_t retries, uint64_t timeout_ms, uint32_t *mtu);
+static ChiakiErrorCode senkusha_run_mtu_in_test(ChiakiSenkusha *senkusha, uint32_t min, uint32_t max, uint32_t retries, uint64_t timeout_ms, uint32_t *mtu, uint32_t initial_guess);
+static ChiakiErrorCode senkusha_run_mtu_out_test(ChiakiSenkusha *senkusha, uint32_t mtu_in, uint32_t min, uint32_t max, uint32_t retries, uint64_t timeout_ms, uint32_t *mtu, uint32_t initial_guess);
 static void senkusha_takion_cb(ChiakiTakionEvent *event, void *user);
 static void senkusha_takion_data(ChiakiSenkusha *senkusha, ChiakiTakionMessageDataType data_type, uint8_t *buf, size_t buf_size);
 static void senkusha_takion_data_ack(ChiakiSenkusha *senkusha, ChiakiSeqNum32 seq_num);
@@ -262,19 +353,27 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_senkusha_run(ChiakiSenkusha *senkusha, uint
 	if(mtu_timeout_ms > 500)
 		mtu_timeout_ms = 500;
 
-	err = senkusha_run_mtu_in_test(senkusha, 576, 1454, 3, mtu_timeout_ms, mtu_in);
+	char peer_ip[64] = { 0 };
+	uint32_t cached_in = 0;
+	uint32_t cached_out = 0;
+	bool has_cached_mtu = senkusha_extract_peer_ip(session, peer_ip, sizeof(peer_ip))
+		&& senkusha_mtu_cache_lookup(peer_ip, &cached_in, &cached_out);
+
+	err = senkusha_run_mtu_in_test(senkusha, 576, 1454, 3, mtu_timeout_ms, mtu_in, has_cached_mtu ? cached_in : 0);
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
 		CHIAKI_LOGE(senkusha->log, "Senkusha MTU in test failed");
 		goto disconnect;
 	}
 
-	err = senkusha_run_mtu_out_test(senkusha, *mtu_in, 576, 1454, 3, mtu_timeout_ms, mtu_out);
+	err = senkusha_run_mtu_out_test(senkusha, *mtu_in, 576, 1454, 3, mtu_timeout_ms, mtu_out, has_cached_mtu ? cached_out : 0);
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
 		CHIAKI_LOGE(senkusha->log, "Senkusha MTU out test failed");
 		goto disconnect;
 	}
+
+	senkusha_mtu_cache_store(peer_ip, *mtu_in, *mtu_out);
 
 disconnect:
 	CHIAKI_LOGI(session->log, "Senkusha is disconnecting");
@@ -388,13 +487,43 @@ static ChiakiErrorCode senkusha_run_rtt_test(ChiakiSenkusha *senkusha, uint16_t 
 	return CHIAKI_ERR_SUCCESS;
 }
 
-static ChiakiErrorCode senkusha_run_mtu_in_test(ChiakiSenkusha *senkusha, uint32_t min, uint32_t max, uint32_t retries, uint64_t timeout_ms, uint32_t *mtu)
+static ChiakiErrorCode senkusha_run_mtu_in_test(ChiakiSenkusha *senkusha, uint32_t min, uint32_t max, uint32_t retries, uint64_t timeout_ms, uint32_t *mtu, uint32_t initial_guess)
 {
 	CHIAKI_LOGI(senkusha->log, "Senkusha starting MTU in test with min %u, max %u, retries %u, timeout %llu ms",
 			(unsigned int)min, (unsigned int)max, (unsigned int)retries, (unsigned long long)timeout_ms);
 
-	uint32_t cur = max;
 	uint32_t request_id = 0;
+	if(initial_guess >= min && initial_guess <= max)
+	{
+		for(uint32_t attempt = 0; attempt < 2; attempt++)
+		{
+			senkusha->state = STATE_EXPECT_MTU;
+			senkusha->state_finished = false;
+			senkusha->state_failed = false;
+			senkusha->mtu_id = ++request_id;
+
+			tkproto_SenkushaMtuCommand mtu_cmd = { 0 };
+			mtu_cmd.id = request_id;
+			mtu_cmd.mtu_req = initial_guess;
+			mtu_cmd.num = 1;
+			ChiakiErrorCode err = senkusha_send_mtu_command(senkusha, &mtu_cmd);
+			if(err != CHIAKI_ERR_SUCCESS)
+				return err;
+
+			err = chiaki_cond_timedwait_pred(&senkusha->state_cond, &senkusha->state_mutex, timeout_ms, state_finished_cond_check, senkusha);
+			if(senkusha->state_finished)
+			{
+				CHIAKI_LOGI(senkusha->log, "Senkusha cached inbound MTU %u verified in 1 probe", (unsigned int)initial_guess);
+				*mtu = initial_guess;
+				return CHIAKI_ERR_SUCCESS;
+			}
+			if(senkusha->should_stop)
+				return CHIAKI_ERR_CANCELED;
+		}
+		CHIAKI_LOGW(senkusha->log, "Senkusha cached inbound MTU %u failed verification, falling back to full search", (unsigned int)initial_guess);
+	}
+
+	uint32_t cur = max;
 	while((max - min) > 1)
 	{
 		bool success = false;
@@ -454,7 +583,7 @@ static ChiakiErrorCode senkusha_run_mtu_in_test(ChiakiSenkusha *senkusha, uint32
 	return CHIAKI_ERR_SUCCESS;
 }
 
-static ChiakiErrorCode senkusha_run_mtu_out_test(ChiakiSenkusha *senkusha, uint32_t mtu_in, uint32_t min, uint32_t max, uint32_t retries, uint64_t timeout_ms, uint32_t *mtu)
+static ChiakiErrorCode senkusha_run_mtu_out_test(ChiakiSenkusha *senkusha, uint32_t mtu_in, uint32_t min, uint32_t max, uint32_t retries, uint64_t timeout_ms, uint32_t *mtu, uint32_t initial_guess)
 {
 	if(min < 8 + MTU_PING_DATA_ADD || max < min || mtu_in < min || mtu_in > max)
 		return CHIAKI_ERR_INVALID_DATA;
@@ -513,6 +642,59 @@ static ChiakiErrorCode senkusha_run_mtu_out_test(ChiakiSenkusha *senkusha, uint3
 	err = CHIAKI_ERR_SUCCESS;
 
 	uint32_t cur = mtu_in;
+	if(initial_guess >= min && initial_guess <= mtu_in)
+	{
+		bool cached_ok = false;
+		for(uint32_t attempt = 0; attempt < 2; attempt++)
+		{
+			uint32_t tag = chiaki_random_32();
+			senkusha->state = STATE_EXPECT_PONG;
+			senkusha->state_finished = false;
+			senkusha->state_failed = false;
+			senkusha->ping_tag = tag;
+			senkusha->ping_test_index = 0;
+			senkusha->ping_index = (uint16_t)attempt;
+
+			ChiakiTakionAVPacket av_packet = { 0 };
+			av_packet.codec = 0xff;
+			av_packet.is_video = false;
+			av_packet.frame_index = senkusha->ping_test_index;
+			av_packet.unit_index = senkusha->ping_index;
+			av_packet.units_in_frame_total = 0x800;
+
+			size_t header_size;
+			err = chiaki_takion_v7_av_packet_format_header(packet_buf, packet_buf_size, &header_size, &av_packet);
+			if(err != CHIAKI_ERR_SUCCESS)
+				goto beach;
+			*((chiaki_unaligned_uint32_t *)(packet_buf + MTU_AV_PACKET_ADD)) = 0;
+			*((chiaki_unaligned_uint32_t *)(packet_buf + MTU_AV_PACKET_ADD + 4)) = htonl(tag);
+
+			err = chiaki_takion_send_raw(&senkusha->takion, packet_buf, initial_guess - MTU_UDP_PACKET_ADD);
+			if(err == CHIAKI_ERR_SUCCESS)
+				err = chiaki_cond_timedwait_pred(&senkusha->state_cond, &senkusha->state_mutex, timeout_ms, state_finished_cond_check, senkusha);
+			if(senkusha->state_finished)
+			{
+				cached_ok = true;
+				break;
+			}
+			if(senkusha->should_stop)
+			{
+				err = CHIAKI_ERR_CANCELED;
+				goto beach;
+			}
+		}
+		if(cached_ok)
+		{
+			CHIAKI_LOGI(senkusha->log, "Senkusha cached outbound MTU %u verified in 1 probe", (unsigned int)initial_guess);
+			min = initial_guess;
+			max = initial_guess;
+		}
+		else
+		{
+			CHIAKI_LOGW(senkusha->log, "Senkusha cached outbound MTU %u failed verification, falling back to full search", (unsigned int)initial_guess);
+		}
+	}
+
 	while((max - min) > 1)
 	{
 		bool success = false;

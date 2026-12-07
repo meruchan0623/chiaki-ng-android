@@ -40,6 +40,8 @@ set(HEADER_FILES
 		include/chiaki/opusencoder.h
 		include/chiaki/orientation.h
 		include/chiaki/bitstream.h
+		include/chiaki/runtime_tuning.h
+		include/chiaki/video_cadence.h
 		include/chiaki/remote/holepunch.h
 		include/chiaki/remote/rudp.h
 		include/chiaki/remote/rudpsendbuffer.h)
@@ -85,6 +87,8 @@ set(SOURCE_FILES
 		src/opusencoder.c
 		src/orientation.c
 		src/bitstream.c
+		src/runtime_tuning.c
+		src/video_cadence.c
 		src/aia.c
 		src/aia.h
 		src/remote/holepunch.c
@@ -113,8 +117,12 @@ set_source_files_properties(${CHIAKI_LIB_PROTO_SOURCE_FILES} ${CHIAKI_LIB_PROTO_
 include_directories("${CHIAKI_LIB_PROTO_INCLUDE_DIR}")
 
 if(CHIAKI_LIB_ENABLE_OPUS)
-	find_package(Opus REQUIRED)
-	include_directories(${Opus_INCLUDE_DIRS})
+	if(CHIAKI_LIB_OPUS_EXTERNAL_PROJECT)
+		include_directories("${OPUS_PREFIX_INCLUDE_DIR}")
+	else()
+		find_package(Opus REQUIRED)
+		include_directories(${Opus_INCLUDE_DIRS})
+	endif()
 endif()
 
 add_library(chiaki-lib ${HEADER_FILES} ${SOURCE_FILES} ${CHIAKI_LIB_PROTO_SOURCE_FILES} ${CHIAKI_LIB_PROTO_HEADER_FILES})
@@ -125,7 +133,7 @@ configure_file(config.h.in include/chiaki/config.h)
 target_include_directories(chiaki-lib PUBLIC "${CMAKE_CURRENT_BINARY_DIR}/include")
 
 if(CMAKE_C_COMPILER_ID STREQUAL GNU OR CMAKE_C_COMPILER_ID STREQUAL Clang)
-	target_compile_options(chiaki-lib PRIVATE -Wall)
+	target_compile_options(chiaki-lib PRIVATE -Wall $<$<CONFIG:Release,RelWithDebInfo>:-O3>)
 endif()
 
 add_dependencies(chiaki-lib chiaki-pb)
@@ -216,8 +224,17 @@ if(CHIAKI_ENABLE_PI_DECODER)
 	target_link_libraries(chiaki-lib ILClient::ILClient)
 endif()
 
+if((DEFINED ANDROID_ABI AND ANDROID_ABI STREQUAL "arm64-v8a") OR (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$"))
+	target_compile_definitions(chiaki-lib PRIVATE CHIAKI_NEON_FEC_ENABLED=1)
+endif()
+
 if(CHIAKI_LIB_ENABLE_OPUS)
-	target_link_libraries(chiaki-lib ${Opus_LIBRARIES})
+	if(CHIAKI_LIB_OPUS_EXTERNAL_PROJECT)
+		target_link_libraries(chiaki-lib opus)
+		target_include_directories(chiaki-lib PUBLIC "${OPUS_PREFIX_INCLUDE_DIR}")
+	else()
+		target_link_libraries(chiaki-lib ${Opus_LIBRARIES})
+	endif()
 endif()
 
 #set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fanalyzer")

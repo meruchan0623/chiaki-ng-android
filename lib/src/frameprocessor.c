@@ -86,6 +86,7 @@ CHIAKI_EXPORT void chiaki_frame_processor_init(ChiakiFrameProcessor *frame_proce
 	frame_processor->buf_stride_per_unit = 0;
 	frame_processor->units_source_expected = 0;
 	frame_processor->units_fec_expected = 0;
+	frame_processor->units_total_expected = 0;
 	frame_processor->units_source_received = 0;
 	frame_processor->units_fec_received = 0;
 	frame_processor->unit_slots = NULL;
@@ -112,6 +113,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_frame_processor_alloc_frame(ChiakiFrameProc
 	frame_processor->flushed = false;
 	frame_processor->units_source_expected = packet->units_in_frame_total - packet->units_in_frame_fec;
 	frame_processor->units_fec_expected = packet->units_in_frame_fec;
+	frame_processor->units_total_expected = packet->units_in_frame_total;
 	if(frame_processor->units_fec_expected < 1)
 		frame_processor->units_fec_expected = 1;
 
@@ -179,7 +181,6 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_frame_processor_alloc_frame(ChiakiFrameProc
 		}
 		frame_processor->frame_buf_size = frame_buf_size_required;
 	}
-	memset(frame_processor->frame_buf, 0, frame_buf_size_required + CHIAKI_VIDEO_BUFFER_PADDING_SIZE);
 
 	return CHIAKI_ERR_SUCCESS;
 }
@@ -220,9 +221,10 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_frame_processor_put_unit(ChiakiFrameProcess
 	unit->data_size = packet->data_size;
 	if(!frame_processor->flushed)
 	{
-		memcpy(frame_processor->frame_buf + packet->unit_index * frame_processor->buf_stride_per_unit,
-				packet->data,
-				packet->data_size);
+		uint8_t *dst = frame_processor->frame_buf + packet->unit_index * frame_processor->buf_stride_per_unit;
+		memcpy(dst, packet->data, packet->data_size);
+		if(packet->data_size < frame_processor->buf_size_per_unit)
+			memset(dst + packet->data_size, 0, frame_processor->buf_size_per_unit - packet->data_size);
 	}
 
 	if(packet->unit_index < frame_processor->units_source_expected)
@@ -236,8 +238,9 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_frame_processor_put_unit(ChiakiFrameProcess
 CHIAKI_EXPORT void chiaki_frame_processor_report_packet_stats(ChiakiFrameProcessor *frame_processor, ChiakiPacketStats *packet_stats)
 {
 	uint64_t received = frame_processor->units_source_received + frame_processor->units_fec_received;
-	uint64_t expected = frame_processor->units_source_expected + frame_processor->units_fec_expected;
-	chiaki_packet_stats_push_generation(packet_stats, received, expected - received);
+	uint64_t expected = frame_processor->units_total_expected;
+	uint64_t lost = expected > received ? expected - received : 0;
+	chiaki_packet_stats_push_generation(packet_stats, received, lost);
 }
 
 static ChiakiErrorCode chiaki_frame_processor_fec(ChiakiFrameProcessor *frame_processor)
@@ -266,6 +269,7 @@ static ChiakiErrorCode chiaki_frame_processor_fec(ChiakiFrameProcessor *frame_pr
 				free(erasures);
 				return CHIAKI_ERR_UNKNOWN;
 			}
+			memset(frame_processor->frame_buf + frame_processor->buf_stride_per_unit * i, 0, frame_processor->buf_size_per_unit);
 			erasures[erasure_index++] = (unsigned int)i;
 		}
 	}
@@ -352,6 +356,7 @@ CHIAKI_EXPORT ChiakiFrameProcessorFlushResult chiaki_frame_processor_flush(Chiak
 	if(result == CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_SUCCESS || result == CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_SUCCESS)
 		chiaki_stream_stats_frame(&frame_processor->completed_stats, (uint64_t)cur);
 
+	memset(frame_processor->frame_buf + cur, 0, CHIAKI_VIDEO_BUFFER_PADDING_SIZE);
 	*frame = frame_processor->frame_buf;
 	*frame_size = cur;
 	return result;

@@ -24,6 +24,11 @@
 
 #include <stdint.h>
 #include <limits.h>
+#include <string.h>
+
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 static inline ChiakiErrorCode set_port(struct sockaddr *sa, uint16_t port)
 {
@@ -159,8 +164,72 @@ static inline ChiakiErrorCode chiaki_send_fully(ChiakiStopPipe *stop_pipe, chiak
 	return CHIAKI_ERR_SUCCESS;
 }
 
-static inline void xor_bytes(uint8_t *dst, uint8_t *src, size_t sz)
+static inline void xor_bytes(uint8_t *__restrict dst, const uint8_t *__restrict src, size_t sz)
 {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+	while(sz >= 64)
+	{
+		uint8x16_t d0 = vld1q_u8(dst);
+		uint8x16_t s0 = vld1q_u8(src);
+		uint8x16_t d1 = vld1q_u8(dst + 16);
+		uint8x16_t s1 = vld1q_u8(src + 16);
+		uint8x16_t d2 = vld1q_u8(dst + 32);
+		uint8x16_t s2 = vld1q_u8(src + 32);
+		uint8x16_t d3 = vld1q_u8(dst + 48);
+		uint8x16_t s3 = vld1q_u8(src + 48);
+		vst1q_u8(dst, veorq_u8(d0, s0));
+		vst1q_u8(dst + 16, veorq_u8(d1, s1));
+		vst1q_u8(dst + 32, veorq_u8(d2, s2));
+		vst1q_u8(dst + 48, veorq_u8(d3, s3));
+		dst += 64;
+		src += 64;
+		sz -= 64;
+	}
+	while(sz >= 16)
+	{
+		uint8x16_t d = vld1q_u8(dst);
+		uint8x16_t s = vld1q_u8(src);
+		vst1q_u8(dst, veorq_u8(d, s));
+		dst += 16;
+		src += 16;
+		sz -= 16;
+	}
+#else
+	while(sz >= 32)
+	{
+		uint64_t d0, s0, d1, s1, d2, s2, d3, s3;
+		memcpy(&d0, dst, 8);
+		memcpy(&s0, src, 8);
+		memcpy(&d1, dst + 8, 8);
+		memcpy(&s1, src + 8, 8);
+		memcpy(&d2, dst + 16, 8);
+		memcpy(&s2, src + 16, 8);
+		memcpy(&d3, dst + 24, 8);
+		memcpy(&s3, src + 24, 8);
+		d0 ^= s0;
+		d1 ^= s1;
+		d2 ^= s2;
+		d3 ^= s3;
+		memcpy(dst, &d0, 8);
+		memcpy(dst + 8, &d1, 8);
+		memcpy(dst + 16, &d2, 8);
+		memcpy(dst + 24, &d3, 8);
+		dst += 32;
+		src += 32;
+		sz -= 32;
+	}
+#endif
+	while(sz >= 8)
+	{
+		uint64_t d, s;
+		memcpy(&d, dst, 8);
+		memcpy(&s, src, 8);
+		d ^= s;
+		memcpy(dst, &d, 8);
+		dst += 8;
+		src += 8;
+		sz -= 8;
+	}
 	while(sz > 0)
 	{
 		*dst ^= *src;

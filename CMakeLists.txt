@@ -17,6 +17,7 @@ option(CHIAKI_ENABLE_BOREALIS "Enable Borealis GUI (For Nintendo Switch or PC)" 
 tri_option(CHIAKI_ENABLE_SETSU "Enable libsetsu for touchpad input from controller" AUTO)
 tri_option(CHIAKI_ENABLE_STEAMDECK_NATIVE "Enable sdeck for native gyro and haptic feedback from Steam Deck" ON)
 option(CHIAKI_LIB_ENABLE_OPUS "Use Opus as part of Chiaki Lib" ON)
+option(CHIAKI_LIB_OPUS_EXTERNAL_PROJECT "Build libopus from source via FetchContent" OFF)
 tri_option(CHIAKI_ENABLE_SPEEX "Use speex for echo cancelling mic playback" AUTO)
 tri_option(CHIAKI_ENABLE_RUDP "Enable Remote Play over Internet" AUTO)
 if(CHIAKI_ENABLE_GUI OR CHIAKI_ENABLE_BOREALIS)
@@ -198,6 +199,10 @@ if(CHIAKI_ENABLE_PI_DECODER)
 	message(STATUS "Pi Decoder enabled")
 else()
 	message(STATUS "Pi Decoder disabled")
+endif()
+
+if(CHIAKI_LIB_OPUS_EXTERNAL_PROJECT AND CHIAKI_LIB_ENABLE_OPUS)
+	include(OpusExternalProject)
 endif()
 
 if(CHIAKI_LIB_JSONC_EXTERNAL_PROJECT)

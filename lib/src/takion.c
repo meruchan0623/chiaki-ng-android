@@ -6,6 +6,7 @@
 #include <chiaki/random.h>
 #include <chiaki/gkcrypt.h>
 #include <chiaki/time.h>
+#include <chiaki/runtime_tuning.h>
 
 #include <fcntl.h>
 #include <stdbool.h>
@@ -13,6 +14,10 @@
 #include <errno.h>
 #include <string.h>
 #include <assert.h>
+
+#ifdef __linux__
+#include <sys/uio.h>
+#endif
 
 #ifdef __APPLE__
 #include <TargetConditionals.h>
@@ -44,7 +49,13 @@
 
 #define TAKION_REORDER_QUEUE_SIZE_EXP 4 // => 16 entries
 #define TAKION_AV_VIDEO_REORDER_QUEUE_SIZE_EXP 6 // => 64 entries
-#define TAKION_AV_REORDER_TIMEOUT_US 16000 // ~1 frame at 60fps
+#define TAKION_AV_REORDER_TIMEOUT_US 16000 // fallback max ~1 frame at 60fps
+
+#define TAKION_PACKET_POOL_SLOTS 256
+#define TAKION_PACKET_POOL_SLOT_SIZE 2048
+#define TAKION_RECVMMSG_BATCH 16
+#define TAKION_SOCKET_RCVBUF_BYTES (2 * 1024 * 1024)
+#define TAKION_DSCP_EF_TOS 0xB8
 
 #define TAKION_POSTPONE_PACKETS_SIZE 32
 
@@ -189,6 +200,142 @@ static ChiakiErrorCode takion_recv_message_cookie_ack(ChiakiTakion *takion);
 static void takion_handle_packet_av(ChiakiTakion *takion, uint8_t base_type, uint8_t *buf, size_t buf_size);
 static ChiakiErrorCode takion_read_extra_sock_messages(ChiakiTakion *takion);
 
+static void takion_packet_pool_init(ChiakiTakion *takion)
+{
+	takion->packet_pool_mem = NULL;
+	takion->packet_pool_free = NULL;
+	takion->packet_pool_free_top = 0;
+	takion->packet_pool_slots = 0;
+	takion->packet_pool_slot_size = TAKION_PACKET_POOL_SLOT_SIZE;
+
+	uint8_t *mem = malloc((size_t)TAKION_PACKET_POOL_SLOTS * TAKION_PACKET_POOL_SLOT_SIZE);
+	uint16_t *free_stack = malloc((size_t)TAKION_PACKET_POOL_SLOTS * sizeof(uint16_t));
+	if(!mem || !free_stack)
+	{
+		free(mem);
+		free(free_stack);
+		return;
+	}
+	for(size_t i = 0; i < TAKION_PACKET_POOL_SLOTS; i++)
+		free_stack[i] = (uint16_t)(TAKION_PACKET_POOL_SLOTS - 1 - i);
+	takion->packet_pool_mem = mem;
+	takion->packet_pool_free = free_stack;
+	takion->packet_pool_free_top = TAKION_PACKET_POOL_SLOTS;
+	takion->packet_pool_slots = TAKION_PACKET_POOL_SLOTS;
+}
+
+static void takion_packet_pool_fini(ChiakiTakion *takion)
+{
+	free(takion->packet_pool_mem);
+	free(takion->packet_pool_free);
+	takion->packet_pool_mem = NULL;
+	takion->packet_pool_free = NULL;
+	takion->packet_pool_free_top = 0;
+	takion->packet_pool_slots = 0;
+}
+
+static uint8_t *takion_packet_alloc(ChiakiTakion *takion, size_t min_size)
+{
+	if(takion->packet_pool_mem && takion->packet_pool_free_top > 0 && min_size <= takion->packet_pool_slot_size)
+	{
+		uint16_t slot = takion->packet_pool_free[--takion->packet_pool_free_top];
+		return takion->packet_pool_mem + (size_t)slot * takion->packet_pool_slot_size;
+	}
+	return malloc(min_size);
+}
+
+static void takion_packet_free(ChiakiTakion *takion, uint8_t *buf)
+{
+	if(!buf)
+		return;
+	if(takion->packet_pool_mem)
+	{
+		uintptr_t addr = (uintptr_t)buf;
+		uintptr_t base = (uintptr_t)takion->packet_pool_mem;
+		uintptr_t end = base + takion->packet_pool_slots * takion->packet_pool_slot_size;
+		if(addr >= base && addr < end)
+		{
+			size_t slot = (size_t)(addr - base) / takion->packet_pool_slot_size;
+			if(takion->packet_pool_free_top < takion->packet_pool_slots)
+				takion->packet_pool_free[takion->packet_pool_free_top++] = (uint16_t)slot;
+			return;
+		}
+	}
+	free(buf);
+}
+
+static bool takion_is_pool_buf(ChiakiTakion *takion, const uint8_t *buf)
+{
+	if(!buf || !takion->packet_pool_mem)
+		return false;
+	uintptr_t addr = (uintptr_t)buf;
+	uintptr_t base = (uintptr_t)takion->packet_pool_mem;
+	uintptr_t end = base + takion->packet_pool_slots * takion->packet_pool_slot_size;
+	return addr >= base && addr < end;
+}
+
+static void takion_av_entry_pool_init(ChiakiTakion *takion)
+{
+	takion->av_entry_pool_mem = NULL;
+	takion->av_entry_pool_free = NULL;
+	takion->av_entry_pool_free_top = 0;
+	takion->av_entry_pool_slots = 0;
+
+	TakionAVPacketEntry *mem = malloc((size_t)TAKION_PACKET_POOL_SLOTS * sizeof(TakionAVPacketEntry));
+	uint16_t *free_stack = malloc((size_t)TAKION_PACKET_POOL_SLOTS * sizeof(uint16_t));
+	if(!mem || !free_stack)
+	{
+		free(mem);
+		free(free_stack);
+		return;
+	}
+	for(size_t i = 0; i < TAKION_PACKET_POOL_SLOTS; i++)
+		free_stack[i] = (uint16_t)(TAKION_PACKET_POOL_SLOTS - 1 - i);
+	takion->av_entry_pool_mem = mem;
+	takion->av_entry_pool_free = free_stack;
+	takion->av_entry_pool_free_top = TAKION_PACKET_POOL_SLOTS;
+	takion->av_entry_pool_slots = TAKION_PACKET_POOL_SLOTS;
+}
+
+static void takion_av_entry_pool_fini(ChiakiTakion *takion)
+{
+	free(takion->av_entry_pool_mem);
+	free(takion->av_entry_pool_free);
+	takion->av_entry_pool_mem = NULL;
+	takion->av_entry_pool_free = NULL;
+	takion->av_entry_pool_free_top = 0;
+	takion->av_entry_pool_slots = 0;
+}
+
+static TakionAVPacketEntry *takion_av_entry_alloc(ChiakiTakion *takion)
+{
+	if(takion->av_entry_pool_mem && takion->av_entry_pool_free_top > 0)
+	{
+		uint16_t slot = takion->av_entry_pool_free[--takion->av_entry_pool_free_top];
+		return ((TakionAVPacketEntry *)takion->av_entry_pool_mem) + slot;
+	}
+	return malloc(sizeof(TakionAVPacketEntry));
+}
+
+static void takion_av_entry_free(ChiakiTakion *takion, TakionAVPacketEntry *entry)
+{
+	if(!entry)
+		return;
+	if(takion->av_entry_pool_mem)
+	{
+		TakionAVPacketEntry *base = (TakionAVPacketEntry *)takion->av_entry_pool_mem;
+		TakionAVPacketEntry *end = base + takion->av_entry_pool_slots;
+		if(entry >= base && entry < end)
+		{
+			size_t slot = (size_t)(entry - base);
+			if(takion->av_entry_pool_free_top < takion->av_entry_pool_slots)
+				takion->av_entry_pool_free[takion->av_entry_pool_free_top++] = (uint16_t)slot;
+			return;
+		}
+	}
+	free(entry);
+}
+
 CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, ChiakiTakionConnectInfo *info, chiaki_socket_t *sock)
 {
 	ChiakiErrorCode ret = CHIAKI_ERR_SUCCESS;
@@ -241,6 +388,8 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
 	takion->postponed_packets_size = 0;
 	takion->postponed_packets_count = 0;
 	takion->enable_dualsense = info->enable_dualsense;
+	takion_packet_pool_init(takion);
+	takion_av_entry_pool_init(takion);
 
 	CHIAKI_LOGI(takion->log, "Takion connecting (version %u)", (unsigned int)info->protocol_version);
 	bool mac_dontfrag = true;
@@ -261,14 +410,45 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
 			CHIAKI_LOGE(takion->log, "Takion had problem reading extra messages from socket using PSN Connection with error: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
 			goto error_sock;
 		}
-		const int rcvbuf_val = takion->a_rwnd;
-		int r = setsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF, (const CHIAKI_SOCKET_BUF_TYPE)&rcvbuf_val, sizeof(rcvbuf_val));
+		const int rcvbuf_target = TAKION_SOCKET_RCVBUF_BYTES;
+		int r = setsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF, (const CHIAKI_SOCKET_BUF_TYPE)&rcvbuf_target, sizeof(rcvbuf_target));
 		if(r < 0)
 		{
-			CHIAKI_LOGE(takion->log, "Takion failed to setsockopt SO_RCVBUF: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
-			ret = CHIAKI_ERR_NETWORK;
-			goto error_sock;
+			CHIAKI_LOGW(takion->log, "Takion SO_RCVBUF 2MB failed, falling back to default %u: " CHIAKI_SOCKET_ERROR_FMT,
+					(unsigned int)takion->a_rwnd, CHIAKI_SOCKET_ERROR_VALUE);
+			const int rcvbuf_val = takion->a_rwnd;
+			r = setsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF, (const CHIAKI_SOCKET_BUF_TYPE)&rcvbuf_val, sizeof(rcvbuf_val));
+			if(r < 0)
+			{
+				CHIAKI_LOGE(takion->log, "Takion failed to setsockopt SO_RCVBUF: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
+				ret = CHIAKI_ERR_NETWORK;
+				goto error_sock;
+			}
 		}
+
+#ifdef IP_TOS
+		if(!info->sa || info->sa->sa_family == AF_INET)
+		{
+			const int tos_val = TAKION_DSCP_EF_TOS;
+			if(setsockopt(takion->sock, IPPROTO_IP, IP_TOS, (const CHIAKI_SOCKET_BUF_TYPE)&tos_val, sizeof(tos_val)) < 0)
+				CHIAKI_LOGW(takion->log, "Takion failed to set IP_TOS DSCP EF (non-fatal): " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
+		}
+#endif
+#ifdef IPV6_TCLASS
+		if(info->sa && info->sa->sa_family == AF_INET6)
+		{
+			const int tclass_val = TAKION_DSCP_EF_TOS;
+			if(setsockopt(takion->sock, IPPROTO_IPV6, IPV6_TCLASS, (const CHIAKI_SOCKET_BUF_TYPE)&tclass_val, sizeof(tclass_val)) < 0)
+				CHIAKI_LOGW(takion->log, "Takion failed to set IPV6_TCLASS DSCP EF (non-fatal): " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
+		}
+#endif
+#ifdef SO_PRIORITY
+		{
+			const int prio_val = 6;
+			if(setsockopt(takion->sock, SOL_SOCKET, SO_PRIORITY, (const CHIAKI_SOCKET_BUF_TYPE)&prio_val, sizeof(prio_val)) < 0)
+				CHIAKI_LOGW(takion->log, "Takion failed to set SO_PRIORITY (non-fatal): " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
+		}
+#endif
 
 #if defined(__APPLE__) && TARGET_OS_OSX
 		SInt32 majorVersion;
@@ -349,14 +529,45 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
 			ret = CHIAKI_ERR_NETWORK;
 			goto error_pipe;
 		}
-		const int rcvbuf_val = takion->a_rwnd;
-		int r = setsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF, (const CHIAKI_SOCKET_BUF_TYPE)&rcvbuf_val, sizeof(rcvbuf_val));
+		const int rcvbuf_target = TAKION_SOCKET_RCVBUF_BYTES;
+		int r = setsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF, (const CHIAKI_SOCKET_BUF_TYPE)&rcvbuf_target, sizeof(rcvbuf_target));
 		if(r < 0)
 		{
-			CHIAKI_LOGE(takion->log, "Takion failed to setsockopt SO_RCVBUF: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
-			ret = CHIAKI_ERR_NETWORK;
-			goto error_sock;
+			CHIAKI_LOGW(takion->log, "Takion SO_RCVBUF 2MB failed, falling back to default %u: " CHIAKI_SOCKET_ERROR_FMT,
+					(unsigned int)takion->a_rwnd, CHIAKI_SOCKET_ERROR_VALUE);
+			const int rcvbuf_val = takion->a_rwnd;
+			r = setsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF, (const CHIAKI_SOCKET_BUF_TYPE)&rcvbuf_val, sizeof(rcvbuf_val));
+			if(r < 0)
+			{
+				CHIAKI_LOGE(takion->log, "Takion failed to setsockopt SO_RCVBUF: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
+				ret = CHIAKI_ERR_NETWORK;
+				goto error_sock;
+			}
 		}
+
+#ifdef IP_TOS
+		if(!info->sa || info->sa->sa_family == AF_INET)
+		{
+			const int tos_val = TAKION_DSCP_EF_TOS;
+			if(setsockopt(takion->sock, IPPROTO_IP, IP_TOS, (const CHIAKI_SOCKET_BUF_TYPE)&tos_val, sizeof(tos_val)) < 0)
+				CHIAKI_LOGW(takion->log, "Takion failed to set IP_TOS DSCP EF (non-fatal): " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
+		}
+#endif
+#ifdef IPV6_TCLASS
+		if(info->sa && info->sa->sa_family == AF_INET6)
+		{
+			const int tclass_val = TAKION_DSCP_EF_TOS;
+			if(setsockopt(takion->sock, IPPROTO_IPV6, IPV6_TCLASS, (const CHIAKI_SOCKET_BUF_TYPE)&tclass_val, sizeof(tclass_val)) < 0)
+				CHIAKI_LOGW(takion->log, "Takion failed to set IPV6_TCLASS DSCP EF (non-fatal): " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
+		}
+#endif
+#ifdef SO_PRIORITY
+		{
+			const int prio_val = 6;
+			if(setsockopt(takion->sock, SOL_SOCKET, SO_PRIORITY, (const CHIAKI_SOCKET_BUF_TYPE)&prio_val, sizeof(prio_val)) < 0)
+				CHIAKI_LOGW(takion->log, "Takion failed to set SO_PRIORITY (non-fatal): " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
+		}
+#endif
 		if(info->ip_dontfrag)
 		{
 #if defined(__APPLE__) && TARGET_OS_OSX
@@ -461,6 +672,8 @@ error_seq_num_local_mutex:
 	chiaki_mutex_fini(&takion->seq_num_local_mutex);
 error_gkcrypt_local_mutex:
 	chiaki_mutex_fini(&takion->gkcrypt_local_mutex);
+	takion_av_entry_pool_fini(takion);
+	takion_packet_pool_fini(takion);
 	return ret;
 }
 
@@ -468,6 +681,8 @@ CHIAKI_EXPORT void chiaki_takion_close(ChiakiTakion *takion)
 {
 	chiaki_stop_pipe_stop(&takion->stop_pipe);
 	chiaki_thread_join(&takion->thread, NULL);
+	takion_av_entry_pool_fini(takion);
+	takion_packet_pool_fini(takion);
 	chiaki_stop_pipe_fini(&takion->stop_pipe);
 	chiaki_mutex_fini(&takion->send_buffer_active_mutex);
 	chiaki_mutex_fini(&takion->seq_num_local_mutex);
@@ -840,10 +1055,17 @@ beach:
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_feedback_history(ChiakiTakion *takion, ChiakiSeqNum16 seq_num, uint8_t event_count, uint8_t *payload, size_t payload_size)
 {
+	uint8_t stack_buf[0xc + 0x300];
 	size_t buf_size = 0xc + payload_size;
-	uint8_t *buf = malloc(buf_size);
-	if(!buf)
-		return CHIAKI_ERR_MEMORY;
+	uint8_t *buf = stack_buf;
+	bool heap_allocated = false;
+	if(buf_size > sizeof(stack_buf))
+	{
+		buf = malloc(buf_size);
+		if(!buf)
+			return CHIAKI_ERR_MEMORY;
+		heap_allocated = true;
+	}
 	buf[0] = TAKION_PACKET_TYPE_FEEDBACK_HISTORY;
 	*((chiaki_unaligned_uint16_t *)(buf + 1)) = htons(seq_num);
 	// number of events in the payload less one: the console adds one back, so the full count
@@ -853,7 +1075,8 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_feedback_history(ChiakiTakion *
 	*((chiaki_unaligned_uint32_t *)(buf + 8)) = 0; // gmac
 	memcpy(buf + 0xc, payload, payload_size);
 	ChiakiErrorCode err = takion_send_feedback_packet(takion, buf, buf_size);
-	free(buf);
+	if(heap_allocated)
+		free(buf);
 	return err;
 }
 
@@ -957,7 +1180,7 @@ static void takion_data_drop(uint64_t seq_num, void *elem_user, void *cb_user)
 	ChiakiTakion *takion = cb_user;
 	CHIAKI_LOGE(takion->log, "Takion dropping data with seq num %#llx", (unsigned long long)seq_num);
 	TakionDataPacketEntry *entry = elem_user;
-	free(entry->packet_buf);
+	takion_packet_free(takion, entry->packet_buf);
 	free(entry);
 }
 
@@ -966,19 +1189,68 @@ static void takion_av_drop(uint64_t seq_num, void *elem_user, void *cb_user)
 	ChiakiTakion *takion = cb_user;
 	CHIAKI_LOGD(takion->log, "Takion dropping AV packet with index %#llx", (unsigned long long)seq_num);
 	TakionAVPacketEntry *entry = elem_user;
-	free(entry->buf);
-	free(entry);
+	takion_packet_free(takion, entry->buf);
+	takion_av_entry_free(takion, entry);
+}
+
+static bool takion_av_queue_should_early_flush(ChiakiReorderQueue *queue, uint64_t *skipped_out)
+{
+	if(!chiaki_runtime_tuning_get_fec_early_flush())
+		return false;
+
+	uint64_t skipped = 0;
+	TakionAVPacketEntry *first_entry = NULL;
+	while(skipped < queue->count)
+	{
+		uint64_t seq_num_peek;
+		void *entry_user = NULL;
+		if(chiaki_reorder_queue_peek(queue, skipped, &seq_num_peek, &entry_user) && entry_user)
+		{
+			first_entry = (TakionAVPacketEntry *)entry_user;
+			break;
+		}
+		skipped++;
+	}
+	if(!first_entry || skipped >= queue->count)
+		return false;
+
+	uint16_t target_frame = first_entry->packet.frame_index;
+	uint16_t source_expected = 0;
+	if(first_entry->packet.units_in_frame_total >= first_entry->packet.units_in_frame_fec)
+		source_expected = first_entry->packet.units_in_frame_total - first_entry->packet.units_in_frame_fec;
+
+	uint16_t same_frame_count = 0;
+	for(uint64_t i = skipped; i < queue->count; i++)
+	{
+		uint64_t seq_num_peek;
+		void *entry_user = NULL;
+		if(!chiaki_reorder_queue_peek(queue, i, &seq_num_peek, &entry_user) || !entry_user)
+			continue;
+		TakionAVPacketEntry *e = (TakionAVPacketEntry *)entry_user;
+		if(e->packet.frame_index == target_frame)
+			same_frame_count++;
+	}
+
+	// Flush with 0ms wait ONLY when the current frame already has enough packets for lossless FEC reconstruction;
+	// avoid skipping slightly reordered tail packets of a high-bitrate 1080p frame just because a newer packet arrived.
+	if(source_expected > 0 && same_frame_count >= source_expected)
+	{
+		*skipped_out = skipped;
+		return true;
+	}
+	return false;
 }
 
 /**
  * Pull and dispatch all in-order entries from the given AV queue.
- * If the head packet is missing, wait up to TAKION_AV_REORDER_TIMEOUT_US before
- * skipping it, then retry. This handles WiFi jitter without stalling on lost packets.
+ * Supports 0ms FEC early flush when enough units arrive,
+ * otherwise waits up to dynamic reorder timeout before skipping missing head packets.
  */
 static void takion_av_queue_flush_with_timeout(ChiakiTakion *takion, ChiakiReorderQueue *queue,
 		int64_t *head_wait_start_us, uint64_t *head_wait_seq_num)
 {
 	int64_t now = chiaki_time_now_monotonic_us();
+	int64_t reorder_timeout_us = (int64_t)chiaki_runtime_tuning_get_reorder_timeout_us();
 	bool made_progress = true;
 
 	while(made_progress)
@@ -997,8 +1269,8 @@ static void takion_av_queue_flush_with_timeout(ChiakiTakion *takion, ChiakiReord
 				event.av = &entry->packet;
 				takion->cb(&event, takion->cb_user);
 			}
-			free(entry->buf);
-			free(entry);
+			takion_packet_free(takion, entry->buf);
+			takion_av_entry_free(takion, entry);
 		}
 
 		if(made_progress)
@@ -1006,6 +1278,19 @@ static void takion_av_queue_flush_with_timeout(ChiakiTakion *takion, ChiakiReord
 
 		if(chiaki_reorder_queue_count(queue) == 0)
 			break;
+
+		uint64_t early_skipped = 0;
+		if(takion_av_queue_should_early_flush(queue, &early_skipped))
+		{
+			CHIAKI_LOGD(takion->log, "Takion AV early FEC flush: skipping %llu missing slot(s) before %#llx",
+				(unsigned long long)early_skipped,
+				(unsigned long long)queue->seq_num_add(queue->begin, early_skipped));
+			queue->begin = queue->seq_num_add(queue->begin, early_skipped);
+			queue->count -= early_skipped;
+			*head_wait_start_us = 0;
+			made_progress = true;
+			continue;
+		}
 
 		if(*head_wait_start_us != 0 && queue->begin != *head_wait_seq_num)
 		{
@@ -1029,10 +1314,11 @@ static void takion_av_queue_flush_with_timeout(ChiakiTakion *takion, ChiakiReord
 		{
 			*head_wait_start_us = now;
 			*head_wait_seq_num = queue->begin;
-			break;
+			if(reorder_timeout_us > 0)
+				break;
 		}
 
-		if(now - *head_wait_start_us <= TAKION_AV_REORDER_TIMEOUT_US)
+		if(now - *head_wait_start_us < reorder_timeout_us)
 			break;
 
 		// Timeout exceeded: skip directly to the first buffered packet so startup
@@ -1061,6 +1347,16 @@ static void takion_av_queue_flush_with_timeout(ChiakiTakion *takion, ChiakiReord
 
 static void takion_av_queues_flush_with_timeout(ChiakiTakion *takion)
 {
+	if(takion->postponed_packets)
+	{
+		for(size_t i = 0; i < takion->postponed_packets_count; i++)
+			takion_packet_free(takion, takion->postponed_packets[i].buf);
+		free(takion->postponed_packets);
+		takion->postponed_packets = NULL;
+		takion->postponed_packets_size = 0;
+		takion->postponed_packets_count = 0;
+	}
+
 	if(takion->video_queue_initialized)
 	{
 		takion_av_queue_flush_with_timeout(takion, &takion->video_queue,
@@ -1071,6 +1367,7 @@ static void takion_av_queues_flush_with_timeout(ChiakiTakion *takion)
 static uint64_t takion_av_queues_next_timeout_ms(ChiakiTakion *takion)
 {
 	int64_t now = chiaki_time_now_monotonic_us();
+	int64_t reorder_timeout_us = (int64_t)chiaki_runtime_tuning_get_reorder_timeout_us();
 	uint64_t timeout_ms = UINT64_MAX;
 	int64_t *head_waits[] = {
 		&takion->video_queue_head_wait_start_us,
@@ -1082,7 +1379,7 @@ static uint64_t takion_av_queues_next_timeout_ms(ChiakiTakion *takion)
 		if(head_wait_start_us == 0)
 			continue;
 
-		int64_t remaining_us = TAKION_AV_REORDER_TIMEOUT_US - (now - head_wait_start_us);
+		int64_t remaining_us = reorder_timeout_us - (now - head_wait_start_us);
 		if(remaining_us <= 0)
 			return 0;
 
@@ -1129,6 +1426,19 @@ static void *takion_thread_func(void *user)
 
 	bool crypt_available = takion->gkcrypt_remote ? true : false;
 
+#if defined(__linux__) && defined(MSG_DONTWAIT)
+	struct mmsghdr msgs[TAKION_RECVMMSG_BATCH];
+	struct iovec iovs[TAKION_RECVMMSG_BATCH];
+	memset(msgs, 0, sizeof(msgs));
+	memset(iovs, 0, sizeof(iovs));
+	for(size_t i = 0; i < TAKION_RECVMMSG_BATCH; i++)
+	{
+		iovs[i].iov_len = TAKION_PACKET_POOL_SLOT_SIZE;
+		msgs[i].msg_hdr.msg_iov = &iovs[i];
+		msgs[i].msg_hdr.msg_iovlen = 1;
+	}
+#endif
+
 	while(true)
 	{
 		if(takion->enable_crypt && !crypt_available && takion->gkcrypt_remote)
@@ -1170,21 +1480,112 @@ static void *takion_thread_func(void *user)
 			takion->postponed_packets_count = 0;
 		}
 
-		size_t received_size = 1500;
-		uint8_t *buf = malloc(received_size); // TODO: no malloc?
-		if(!buf)
-			break;
 		uint64_t recv_timeout_ms = takion_av_queues_next_timeout_ms(takion);
 		if(recv_timeout_ms == 0)
 		{
-			free(buf);
 			takion_av_queues_flush_with_timeout(takion);
 			continue;
 		}
+#if defined(__linux__) && defined(MSG_DONTWAIT)
+		if(chiaki_runtime_tuning_get_recvmmsg_enabled())
+		{
+			ChiakiErrorCode sel_err = chiaki_stop_pipe_select_single(&takion->stop_pipe, takion->sock, false, recv_timeout_ms);
+			if(sel_err == CHIAKI_ERR_TIMEOUT)
+			{
+				takion_av_queues_flush_with_timeout(takion);
+				continue;
+			}
+			if(sel_err != CHIAKI_ERR_SUCCESS)
+				break;
+
+			bool socket_fatal = false;
+			for(int drain_round = 0; drain_round < 4; drain_round++)
+			{
+				uint8_t *batch_bufs[TAKION_RECVMMSG_BATCH];
+				size_t batch_cap = 0;
+				for(size_t i = 0; i < TAKION_RECVMMSG_BATCH; i++)
+				{
+					uint8_t *b = takion_packet_alloc(takion, TAKION_PACKET_POOL_SLOT_SIZE);
+					if(!b)
+						break;
+					iovs[i].iov_base = b;
+					iovs[i].iov_len = TAKION_PACKET_POOL_SLOT_SIZE;
+					msgs[i].msg_hdr.msg_flags = 0;
+					msgs[i].msg_len = 0;
+					batch_bufs[i] = b;
+					batch_cap++;
+				}
+				if(batch_cap == 0)
+				{
+					socket_fatal = true;
+					break;
+				}
+
+				int received_msgs = recvmmsg(takion->sock, msgs, (unsigned int)batch_cap, MSG_DONTWAIT, NULL);
+				if(received_msgs < 0)
+				{
+					int err_no = errno;
+					for(size_t i = 0; i < batch_cap; i++)
+						takion_packet_free(takion, batch_bufs[i]);
+					if(err_no == EAGAIN || err_no == EWOULDBLOCK)
+					{
+						takion_av_queues_flush_with_timeout(takion);
+						break;
+					}
+					if(err_no == ENOSYS || err_no == EOPNOTSUPP)
+					{
+						CHIAKI_LOGW(takion->log, "recvmmsg unsupported, falling back to recv");
+						chiaki_runtime_tuning_set_recvmmsg_enabled(false);
+						break;
+					}
+					CHIAKI_LOGE(takion->log, "Takion recvmmsg failed: %d", err_no);
+					socket_fatal = true;
+					break;
+				}
+
+				for(int i = received_msgs; i < (int)batch_cap; i++)
+					takion_packet_free(takion, batch_bufs[i]);
+
+				bool fatal_empty = false;
+				for(int i = 0; i < received_msgs; i++)
+				{
+					size_t msg_len = (size_t)msgs[i].msg_len;
+					if(msg_len == 0)
+					{
+						takion_packet_free(takion, batch_bufs[i]);
+						fatal_empty = true;
+						continue;
+					}
+					uint8_t *pkt_buf = batch_bufs[i];
+					if(!takion_is_pool_buf(takion, pkt_buf))
+					{
+						uint8_t *resized = realloc(pkt_buf, msg_len);
+						if(resized)
+							pkt_buf = resized;
+					}
+					takion_handle_packet(takion, pkt_buf, msg_len);
+				}
+				if(fatal_empty && received_msgs == 1)
+				{
+					socket_fatal = true;
+					break;
+				}
+				if(received_msgs < (int)batch_cap)
+					break;
+			}
+			if(socket_fatal)
+				break;
+			continue;
+		}
+#endif
+		size_t received_size = TAKION_PACKET_POOL_SLOT_SIZE;
+		uint8_t *buf = takion_packet_alloc(takion, received_size);
+		if(!buf)
+			break;
 		ChiakiErrorCode err = takion_recv(takion, buf, &received_size, recv_timeout_ms);
 		if(err != CHIAKI_ERR_SUCCESS)
 		{
-			free(buf);
+			takion_packet_free(takion, buf);
 			if(err == CHIAKI_ERR_TIMEOUT)
 			{
 				takion_av_queues_flush_with_timeout(takion);
@@ -1192,13 +1593,17 @@ static void *takion_thread_func(void *user)
 			}
 			break;
 		}
-		uint8_t *resized_buf = realloc(buf, received_size);
-		if(!resized_buf)
+		if(!takion_is_pool_buf(takion, buf))
 		{
-			free(buf);
-			continue;
+			uint8_t *resized_buf = realloc(buf, received_size);
+			if(!resized_buf)
+			{
+				takion_packet_free(takion, buf);
+				continue;
+			}
+			buf = resized_buf;
 		}
-		takion_handle_packet(takion, resized_buf, received_size);
+		takion_handle_packet(takion, buf, received_size);
 	}
 
 	// Other threads (e.g. the heartbeat or an IDR request) may still send data, so stop them from using the send buffer first
@@ -1206,6 +1611,16 @@ static void *takion_thread_func(void *user)
 	takion->send_buffer_active = false;
 	chiaki_mutex_unlock(&takion->send_buffer_active_mutex);
 	chiaki_takion_send_buffer_fini(&takion->send_buffer);
+
+	if(takion->postponed_packets)
+	{
+		for(size_t i = 0; i < takion->postponed_packets_count; i++)
+			takion_packet_free(takion, takion->postponed_packets[i].buf);
+		free(takion->postponed_packets);
+		takion->postponed_packets = NULL;
+		takion->postponed_packets_size = 0;
+		takion->postponed_packets_count = 0;
+	}
 
 	if(takion->video_queue_initialized)
 	{
@@ -1301,7 +1716,10 @@ static void takion_postpone_packet(ChiakiTakion *takion, uint8_t *buf, size_t bu
 	{
 		takion->postponed_packets = calloc(TAKION_POSTPONE_PACKETS_SIZE, sizeof(ChiakiTakionPostponedPacket));
 		if(!takion->postponed_packets)
+		{
+			takion_packet_free(takion, buf);
 			return;
+		}
 		takion->postponed_packets_size = TAKION_POSTPONE_PACKETS_SIZE;
 		takion->postponed_packets_count = 0;
 	}
@@ -1309,6 +1727,7 @@ static void takion_postpone_packet(ChiakiTakion *takion, uint8_t *buf, size_t bu
 	if(takion->postponed_packets_count >= takion->postponed_packets_size)
 	{
 		CHIAKI_LOGE(takion->log, "Should postpone a packet, but there is no space left");
+		takion_packet_free(takion, buf);
 		return;
 	}
 
@@ -1328,7 +1747,7 @@ static void takion_handle_packet(ChiakiTakion *takion, uint8_t *buf, size_t buf_
 
 	if(takion_handle_packet_mac(takion, base_type, buf, buf_size) != CHIAKI_ERR_SUCCESS)
 	{
-		free(buf);
+		takion_packet_free(takion, buf);
 		return;
 	}
 
@@ -1347,7 +1766,7 @@ static void takion_handle_packet(ChiakiTakion *takion, uint8_t *buf, size_t buf_
 		default:
 			CHIAKI_LOGW(takion->log, "Takion packet with unknown type %#x received", base_type);
 			chiaki_log_hexdump(takion->log, CHIAKI_LOG_WARNING, buf, buf_size);
-			free(buf);
+			takion_packet_free(takion, buf);
 			break;
 	}
 }
@@ -1359,7 +1778,7 @@ static void takion_handle_packet_message(ChiakiTakion *takion, uint8_t *buf, siz
 	ChiakiErrorCode err = takion_parse_message(takion, buf+1, buf_size-1, &msg);
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
-		free(buf);
+		takion_packet_free(takion, buf);
 		return;
 	}
 
@@ -1373,11 +1792,11 @@ static void takion_handle_packet_message(ChiakiTakion *takion, uint8_t *buf, siz
 			break;
 		case TAKION_CHUNK_TYPE_DATA_ACK:
 			takion_handle_packet_message_data_ack(takion, msg.chunk_flags, msg.payload, msg.payload_size);
-			free(buf);
+			takion_packet_free(takion, buf);
 			break;
 		default:
 			CHIAKI_LOGW(takion->log, "Takion received message with unknown chunk type = %#x", msg.chunk_type);
-			free(buf);
+			takion_packet_free(takion, buf);
 			break;
 	}
 }
@@ -1396,7 +1815,7 @@ static void takion_flush_data_queue(ChiakiTakion *takion)
 
 		if(entry->payload_size < 9)
 		{
-			free(entry->packet_buf);
+			takion_packet_free(takion, entry->packet_buf);
 			free(entry);
 			continue;
 		}
@@ -1425,7 +1844,7 @@ static void takion_flush_data_queue(ChiakiTakion *takion)
 			takion->cb(&event, takion->cb_user);
 		}
 
-		free(entry->packet_buf);
+		takion_packet_free(takion, entry->packet_buf);
 		free(entry);
 	}
 
@@ -1441,12 +1860,16 @@ static void takion_handle_packet_message_data(ChiakiTakion *takion, uint8_t *pac
 	if(payload_size < 9)
 	{
 		CHIAKI_LOGE(takion->log, "Takion received data with a size less than the header size");
+		takion_packet_free(takion, packet_buf);
 		return;
 	}
 
 	TakionDataPacketEntry *entry = malloc(sizeof(TakionDataPacketEntry));
 	if(!entry)
+	{
+		takion_packet_free(takion, packet_buf);
 		return;
+	}
 
 	entry->type_b = type_b;
 	entry->packet_buf = packet_buf;
@@ -1678,7 +2101,7 @@ static void takion_handle_packet_av(ChiakiTakion *takion, uint8_t base_type, uin
 	assert(base_type == TAKION_PACKET_TYPE_VIDEO || base_type == TAKION_PACKET_TYPE_AUDIO);
 	if((takion->disable_audio_video & CHIAKI_VIDEO_DISABLED) && (base_type == TAKION_PACKET_TYPE_VIDEO))
 	{
-		free(buf);
+		takion_packet_free(takion, buf);
 		return;
 	}
 	ChiakiTakionAVPacket packet;
@@ -1687,12 +2110,12 @@ static void takion_handle_packet_av(ChiakiTakion *takion, uint8_t base_type, uin
 	{
 		if(err == CHIAKI_ERR_BUF_TOO_SMALL)
 			CHIAKI_LOGE(takion->log, "Takion received AV packet that was too small");
-		free(buf);
+		takion_packet_free(takion, buf);
 		return;
 	}
 	if((takion->disable_audio_video & CHIAKI_AUDIO_DISABLED) && (base_type == TAKION_PACKET_TYPE_AUDIO) && !packet.is_haptics)
 	{
-		free(buf);
+		takion_packet_free(takion, buf);
 		return;
 	}
 
@@ -1706,7 +2129,7 @@ static void takion_handle_packet_av(ChiakiTakion *takion, uint8_t base_type, uin
 			event.av = &packet;
 			takion->cb(&event, takion->cb_user);
 		}
-		free(buf);
+		takion_packet_free(takion, buf);
 		return;
 	}
 	ChiakiReorderQueue *queue = &takion->video_queue;
@@ -1730,7 +2153,7 @@ static void takion_handle_packet_av(ChiakiTakion *takion, uint8_t base_type, uin
 				event.av = &packet;
 				takion->cb(&event, takion->cb_user);
 			}
-			free(buf);
+			takion_packet_free(takion, buf);
 			return;
 		}
 		chiaki_reorder_queue_set_drop_strategy(queue, CHIAKI_REORDER_QUEUE_DROP_STRATEGY_BEGIN);
@@ -1740,10 +2163,10 @@ static void takion_handle_packet_av(ChiakiTakion *takion, uint8_t base_type, uin
 		*head_wait_seq_num = queue_begin;
 	}
 
-	TakionAVPacketEntry *entry = malloc(sizeof(TakionAVPacketEntry));
+	TakionAVPacketEntry *entry = takion_av_entry_alloc(takion);
 	if(!entry)
 	{
-		free(buf);
+		takion_packet_free(takion, buf);
 		return;
 	}
 	entry->base_type = base_type;

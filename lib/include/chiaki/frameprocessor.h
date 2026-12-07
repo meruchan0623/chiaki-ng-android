@@ -64,6 +64,7 @@ typedef struct chiaki_frame_processor_t
 	size_t buf_stride_per_unit;
 	unsigned int units_source_expected;
 	unsigned int units_fec_expected;
+	unsigned int units_total_expected;
 	unsigned int units_source_received;
 	unsigned int units_fec_received;
 	ChiakiFrameUnit *unit_slots;
