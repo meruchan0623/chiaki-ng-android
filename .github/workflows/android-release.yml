@@ -36,7 +36,7 @@ jobs:
           submodules: recursive
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -50,19 +50,41 @@ jobs:
             perl \
             make \
             ninja-build \
-            pkg-config
+            pkg-config \
+            unzip
           python3 -c "import google.protobuf; print('python protobuf OK')"
           protoc --version
 
       - name: Install required Android SDK, NDK, and CMake
         run: |
+          set -euo pipefail
+          # Free disk space from unused preinstalled NDKs / large toolchains on runner
+          if [ -d "${ANDROID_HOME}/ndk" ]; then
+            find "${ANDROID_HOME}/ndk" -mindepth 1 -maxdepth 1 ! -name "28.2.13676358" -exec sudo rm -rf {} +
+          fi
+          sudo rm -rf /usr/share/dotnet /opt/ghc || true
+          df -h
+
           SDK_MANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
           yes | "${SDK_MANAGER}" --licenses > /dev/null || true
           "${SDK_MANAGER}" --install \
             "platforms;android-35" \
             "build-tools;35.0.0" \
-            "ndk;28.2.13676358" \
             "cmake;3.22.1"
+
+          NDK_DIR="${ANDROID_HOME}/ndk/28.2.13676358"
+          if [ ! -f "${NDK_DIR}/source.properties" ]; then
+            NDK_ZIP="${RUNNER_TEMP}/android-ndk-r28c-linux.zip"
+            curl -fSL --retry 5 --retry-delay 3 \
+              "https://dl.google.com/android/repository/android-ndk-r28c-linux.zip" \
+              -o "${NDK_ZIP}"
+            mkdir -p "${ANDROID_HOME}/ndk"
+            unzip -q "${NDK_ZIP}" -d "${RUNNER_TEMP}/ndk-extract"
+            rm -rf "${NDK_DIR}"
+            mv "${RUNNER_TEMP}/ndk-extract/android-ndk-r28c" "${NDK_DIR}"
+            rm -rf "${NDK_ZIP}" "${RUNNER_TEMP}/ndk-extract"
+          fi
+          cat "${NDK_DIR}/source.properties"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
