@@ -4,6 +4,7 @@ package com.metallic.chiaki.runtime
 
 import android.net.LocalServerSocket
 import android.net.LocalSocket
+import android.os.Process
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import java.io.BufferedInputStream
@@ -20,6 +21,7 @@ import java.util.concurrent.atomic.AtomicInteger
 typealias ControlRequestHandler = (Map<String, Any?>) -> Map<String, Any?>
 
 class RuntimeControlServer(
+	private val enforceAuthorizedUid: Boolean = true,
 	private val handler: ControlRequestHandler
 ) : Closeable
 {
@@ -153,6 +155,17 @@ class RuntimeControlServer(
 			catch(_: IOException)
 			{
 				break
+			}
+
+			if(enforceAuthorizedUid)
+			{
+				val peerUid = runCatching { client.peerCredentials.uid }.getOrNull()
+				val myUid = runCatching { Process.myUid() }.getOrNull()
+				if(peerUid == null || (peerUid != 2000 && peerUid != myUid))
+				{
+					runCatching { client.close() }
+					continue
+				}
 			}
 
 			if(activeClients.incrementAndGet() > MAX_CLIENTS)

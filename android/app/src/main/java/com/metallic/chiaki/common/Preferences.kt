@@ -11,6 +11,7 @@ import com.metallic.chiaki.lib.Codec
 import com.metallic.chiaki.lib.ConnectVideoProfile
 import com.metallic.chiaki.lib.VideoFPSPreset
 import com.metallic.chiaki.lib.VideoResolutionPreset
+import com.metallic.chiaki.runtime.RuntimeKnobsStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -36,7 +37,8 @@ class Preferences(context: Context)
 	enum class Codec(val value: String, @StringRes val title: Int, val codec: com.metallic.chiaki.lib.Codec)
 	{
 		CODEC_H264("h264", R.string.preferences_codec_title_h264, com.metallic.chiaki.lib.Codec.CODEC_H264),
-		CODEC_H265("h265", R.string.preferences_codec_title_h265, com.metallic.chiaki.lib.Codec.CODEC_H265)
+		CODEC_H265("h265", R.string.preferences_codec_title_h265, com.metallic.chiaki.lib.Codec.CODEC_H265),
+		CODEC_H265_HDR("h265_hdr", R.string.preferences_codec_title_h265_hdr, com.metallic.chiaki.lib.Codec.CODEC_H265_HDR)
 	}
 
 	companion object
@@ -49,7 +51,8 @@ class Preferences(context: Context)
 		val codecAll = Codec.values()
 	}
 
-	private val sharedPreferences = PreferenceManager.getDefaultSharedPreferences(context)
+	private val appContext = context.applicationContext
+	private val sharedPreferences = PreferenceManager.getDefaultSharedPreferences(appContext)
 	private val sharedPreferenceChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
 		when(key)
 		{
@@ -79,6 +82,13 @@ class Preferences(context: Context)
 		get() = sharedPreferences.getBoolean(rumbleEnabledKey, true)
 		set(value) { sharedPreferences.edit().putBoolean(rumbleEnabledKey, value).apply() }
 
+	var rumbleGain: Float
+		get() = sharedPreferences.getFloat("rumble_gain", 1.0f).coerceIn(0.0f, 2.0f)
+		set(value) {
+			val clamped = if (value.isFinite()) value.coerceIn(0.0f, 2.0f) else 1.0f
+			sharedPreferences.edit().putFloat("rumble_gain", clamped).apply()
+		}
+
 	val motionEnabledKey get() = resources.getString(R.string.preferences_motion_enabled_key)
 	var motionEnabled
 		get() = sharedPreferences.getBoolean(motionEnabledKey, true)
@@ -103,6 +113,81 @@ class Preferences(context: Context)
 	var promptSleepOnDisconnect: Boolean
 		get() = sharedPreferences.getBoolean(promptSleepOnDisconnectKey, true)
 		set(value) { sharedPreferences.edit().putBoolean(promptSleepOnDisconnectKey, value).apply() }
+
+	var audioBufferSize: Int
+		get() = sharedPreferences.getInt("audio_buffer_size", 9600).coerceIn(4800, 38400)
+		set(value) { sharedPreferences.edit().putInt("audio_buffer_size", value.coerceIn(4800, 38400)).apply() }
+
+	var dualSenseDirectUsb: Boolean
+		get() = sharedPreferences.getBoolean("dualsense_direct_usb", true)
+		set(value) { sharedPreferences.edit().putBoolean("dualsense_direct_usb", value).apply() }
+
+	var bluetoothTriggerHaptics: Boolean
+		get() = sharedPreferences.getBoolean("bluetooth_trigger_haptics", true)
+		set(value) { sharedPreferences.edit().putBoolean("bluetooth_trigger_haptics", value).apply() }
+
+	var streamerMode: Boolean
+		get() = sharedPreferences.getBoolean("streamer_mode", false)
+		set(value) { sharedPreferences.edit().putBoolean("streamer_mode", value).apply() }
+
+	var menuShortcutEnabled: Boolean
+		get() = sharedPreferences.getBoolean("menu_shortcut_enabled", true)
+		set(value) { sharedPreferences.edit().putBoolean("menu_shortcut_enabled", value).apply() }
+
+	var backgroundMode: String
+		get() = RuntimeKnobsStore.normalizeBackgroundMode(sharedPreferences.getString("background_mode", "pip"))
+		set(value) {
+			val normalized = RuntimeKnobsStore.normalizeBackgroundMode(value)
+			sharedPreferences.edit().putString("background_mode", normalized).apply()
+			RuntimeKnobsStore(appContext).syncBackgroundModeFromPreferences(normalized)
+		}
+
+	fun toProfileSettings(existing: ProfileSettings = ProfileSettings()): ProfileSettings =
+		existing.copy(
+			resolution = resolution.value,
+			fps = fps.value,
+			bitrate = bitrate,
+			codec = codec.value,
+			audioBufferSize = audioBufferSize,
+			discoveryEnabled = discoveryEnabled,
+			onScreenControlsEnabled = onScreenControlsEnabled,
+			touchpadOnlyEnabled = touchpadOnlyEnabled,
+			rumbleEnabled = rumbleEnabled,
+			rumbleGain = rumbleGain,
+			motionEnabled = motionEnabled,
+			buttonHapticEnabled = buttonHapticEnabled,
+			swapCrossMoon = swapCrossMoon,
+			logVerbose = logVerbose,
+			dualSenseDirectUsb = dualSenseDirectUsb,
+			bluetoothTriggerHaptics = bluetoothTriggerHaptics,
+			menuShortcutEnabled = menuShortcutEnabled,
+			streamerMode = streamerMode,
+			backgroundMode = backgroundMode,
+			promptSleepOnDisconnect = promptSleepOnDisconnect
+		)
+
+	fun applyProfileSettings(settings: ProfileSettings) {
+		Resolution.entries.firstOrNull { it.value == settings.resolution }?.let { resolution = it }
+		FPS.entries.firstOrNull { it.value == settings.fps }?.let { fps = it }
+		bitrate = settings.bitrate
+		Codec.entries.firstOrNull { it.value == settings.codec }?.let { codec = it }
+		audioBufferSize = settings.audioBufferSize
+		discoveryEnabled = settings.discoveryEnabled
+		onScreenControlsEnabled = settings.onScreenControlsEnabled
+		touchpadOnlyEnabled = settings.touchpadOnlyEnabled
+		rumbleEnabled = settings.rumbleEnabled
+		rumbleGain = settings.rumbleGain
+		motionEnabled = settings.motionEnabled
+		buttonHapticEnabled = settings.buttonHapticEnabled
+		swapCrossMoon = settings.swapCrossMoon
+		logVerbose = settings.logVerbose
+		dualSenseDirectUsb = settings.dualSenseDirectUsb
+		bluetoothTriggerHaptics = settings.bluetoothTriggerHaptics
+		menuShortcutEnabled = settings.menuShortcutEnabled
+		streamerMode = settings.streamerMode
+		backgroundMode = settings.backgroundMode
+		promptSleepOnDisconnect = settings.promptSleepOnDisconnect
+	}
 
 	val resolutionKey get() = resources.getString(R.string.preferences_resolution_key)
 	var resolution

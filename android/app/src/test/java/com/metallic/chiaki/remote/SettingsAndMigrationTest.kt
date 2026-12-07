@@ -12,14 +12,23 @@ import com.metallic.chiaki.common.RegisteredHost
 import com.metallic.chiaki.common.SerializedManualHost
 import com.metallic.chiaki.common.SerializedProfile
 import com.metallic.chiaki.common.SerializedRegisteredHost
+import com.metallic.chiaki.common.SerializedRuntimeKnobs
 import com.metallic.chiaki.common.SerializedSettings
+import com.metallic.chiaki.common.SerializedShaderConfig
 import com.metallic.chiaki.common.deserializeSettingsFromJson
 import com.metallic.chiaki.common.serializeSettingsToJson
 import com.metallic.chiaki.lib.Target
+import com.metallic.chiaki.render.ScaleMode
+import com.metallic.chiaki.render.ShaderConfig
+import com.metallic.chiaki.render.SharpeningMode
+import com.metallic.chiaki.render.VideoPreset
+import com.metallic.chiaki.render.VideoStreamParams
+import com.metallic.chiaki.runtime.RuntimeKnobs
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
@@ -119,6 +128,12 @@ class SettingsAndMigrationTest
 						bitrate = 8000,
 						codec = "h264",
 						rumbleEnabled = false,
+						dualSenseDirectUsb = false,
+						bluetoothTriggerHaptics = false,
+						menuShortcutEnabled = false,
+						streamerMode = true,
+						backgroundMode = "keepalive_60s",
+						promptSleepOnDisconnect = false,
 						psnAuthToken = "tok_abc",
 						psnRefreshToken = "ref_xyz",
 						psnAuthTokenExpiryEpochSec = 1799999999L,
@@ -126,7 +141,51 @@ class SettingsAndMigrationTest
 					)
 				)
 			),
-			activeProfile = "travel"
+			activeProfile = "travel",
+			videoPresets = listOf(
+				VideoPreset(
+					id = "custom_oled",
+					name = "OLED Vivid",
+					subtitle = "Dark room",
+					isBuiltIn = false,
+					updatedAtMs = 1700000000000L,
+					scaleModeId = ScaleMode.ZOOM_TO_FILL.id,
+					shadowBoostPercent = 20,
+					sharpeningModeId = SharpeningMode.RCAS.id,
+					sharpeningStrength = 0.65f,
+					debandingEnabled = true,
+					contrast = 1.1f,
+					saturation = 1.15f,
+					streamParams = VideoStreamParams("RES_1080P", 60, "CODEC_H265", 25000, "adaptive_throttle")
+				)
+			),
+			activeVideoPresetId = "custom_oled",
+			runtimeKnobs = SerializedRuntimeKnobs.fromRuntimeKnobs(
+				RuntimeKnobs(
+					lowLatencyMode = "standard",
+					reorderTimeoutUs = 4000,
+					fecEarlyFlush = false,
+					audioBackend = "mediacodec",
+					audioPrefillFrames = 3,
+					oboeSharingMode = "exclusive",
+					backgroundMode = "keepalive_60s",
+					forceGlPipeline = true,
+					recvmmsgEnabled = false,
+					refreshRatePolicy = "balanced"
+				)
+			),
+			shaderConfig = SerializedShaderConfig.fromShaderConfig(
+				ShaderConfig(
+					forceGlPipeline = true,
+					scaleMode = ScaleMode.ZOOM_TO_FILL,
+					customZoom = 1.2f,
+					shadowBoostPercent = 25,
+					sharpeningMode = SharpeningMode.RCAS,
+					sharpeningStrength = 0.7f,
+					debandingEnabled = true,
+					hdrOutput = true
+				)
+			)
 		)
 
 		val json = serializeSettingsToJson(original)
@@ -139,6 +198,20 @@ class SettingsAndMigrationTest
 		assertTrue(restored.registeredHosts[0].hiddenHost)
 		assertEquals("travel", restored.activeProfile)
 		assertEquals(2, restored.profiles.size)
+		assertFalse(restored.profiles[1].settings.dualSenseDirectUsb)
+		assertFalse(restored.profiles[1].settings.bluetoothTriggerHaptics)
+		assertFalse(restored.profiles[1].settings.menuShortcutEnabled)
+		assertTrue(restored.profiles[1].settings.streamerMode)
+		assertEquals("keepalive_60s", restored.profiles[1].settings.backgroundMode)
+		assertFalse(restored.profiles[1].settings.promptSleepOnDisconnect)
+		assertEquals("custom_oled", restored.activeVideoPresetId)
+		assertEquals(1, restored.videoPresets.size)
+		assertEquals("custom_oled", restored.videoPresets[0].id)
+		assertEquals("adaptive_throttle", restored.videoPresets[0].streamParams?.refreshRatePolicy)
+		assertEquals("keepalive_60s", restored.runtimeKnobs?.toRuntimeKnobs()?.backgroundMode)
+		assertTrue(restored.runtimeKnobs?.toRuntimeKnobs()?.forceGlPipeline == true)
+		assertEquals(ScaleMode.ZOOM_TO_FILL, restored.shaderConfig?.toShaderConfig()?.scaleMode)
+		assertTrue(restored.shaderConfig?.toShaderConfig()?.hdrOutput == true)
 	}
 
 	@Test
@@ -175,6 +248,48 @@ class SettingsAndMigrationTest
 		assertFalse(parsed.registeredHosts[0].hiddenHost)
 		assertEquals(ProfileManager.DEFAULT_PROFILE, parsed.activeProfile)
 		assertTrue(parsed.profiles.isEmpty())
+		assertTrue(parsed.videoPresets.isEmpty())
+		assertNull(parsed.activeVideoPresetId)
+		assertNull(parsed.runtimeKnobs)
+		assertNull(parsed.shaderConfig)
+	}
+
+	@Test
+	fun deserializeLegacyV3ProfileDefaultsControllerAndBackgroundFields()
+	{
+		val legacyV3Json = """
+			{
+			  "format": "chiaki-settings",
+			  "version": 3,
+			  "settings": {
+			    "registered_hosts": [],
+			    "manual_hosts": [],
+			    "profiles": [
+			      {
+			        "name": "default",
+			        "settings": {
+			          "resolution": "1080p",
+			          "fps": "60",
+			          "codec": "h265"
+			        }
+			      }
+			    ],
+			    "active_profile": "default"
+			  }
+			}
+		""".trimIndent()
+
+		val parsed = deserializeSettingsFromJson(legacyV3Json)
+		assertEquals(1, parsed.profiles.size)
+		val p = parsed.profiles[0].settings
+		assertTrue(p.dualSenseDirectUsb)
+		assertTrue(p.bluetoothTriggerHaptics)
+		assertTrue(p.menuShortcutEnabled)
+		assertFalse(p.streamerMode)
+		assertEquals("pip", p.backgroundMode)
+		assertTrue(p.promptSleepOnDisconnect)
+		assertNull(parsed.runtimeKnobs)
+		assertNull(parsed.shaderConfig)
 	}
 
 	@Test(expected = IOException::class)

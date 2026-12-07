@@ -4,6 +4,7 @@ package com.metallic.chiaki.common
 
 import android.app.Activity
 import android.content.ClipData
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.util.Log
@@ -12,6 +13,14 @@ import androidx.room.*
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.metallic.chiaki.R
 import com.metallic.chiaki.lib.Target
+import com.metallic.chiaki.render.ScaleMode
+import com.metallic.chiaki.render.ShaderConfig
+import com.metallic.chiaki.render.ShaderPreferences
+import com.metallic.chiaki.render.SharpeningMode
+import com.metallic.chiaki.render.VideoPreset
+import com.metallic.chiaki.render.VideoPresetStore
+import com.metallic.chiaki.runtime.RuntimeKnobs
+import com.metallic.chiaki.runtime.RuntimeKnobsStore
 import com.squareup.moshi.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -99,19 +108,136 @@ data class SerializedManualHost(
 )
 
 @JsonClass(generateAdapter = true)
+data class SerializedRuntimeKnobs(
+	@Json(name = "low_latency_mode") val lowLatencyMode: String = "vendor",
+	@Json(name = "reorder_timeout_us") val reorderTimeoutUs: Int = 2000,
+	@Json(name = "fec_early_flush") val fecEarlyFlush: Boolean = true,
+	@Json(name = "audio_backend") val audioBackend: String = "libopus",
+	@Json(name = "audio_prefill_frames") val audioPrefillFrames: Int = 2,
+	@Json(name = "oboe_sharing_mode") val oboeSharingMode: String = "shared",
+	@Json(name = "background_mode") val backgroundMode: String = "pip",
+	@Json(name = "force_gl_pipeline") val forceGlPipeline: Boolean = false,
+	@Json(name = "recvmmsg_enabled") val recvmmsgEnabled: Boolean = true,
+	@Json(name = "refresh_rate_policy") val refreshRatePolicy: String = "low_latency_120hz"
+)
+{
+	fun toRuntimeKnobs(): RuntimeKnobs = RuntimeKnobs(
+		lowLatencyMode = RuntimeKnobsStore.normalizeLowLatencyMode(lowLatencyMode),
+		reorderTimeoutUs = reorderTimeoutUs.coerceIn(0, 16000),
+		fecEarlyFlush = fecEarlyFlush,
+		audioBackend = RuntimeKnobsStore.normalizeAudioBackend(audioBackend),
+		audioPrefillFrames = audioPrefillFrames.coerceIn(1, 4),
+		oboeSharingMode = RuntimeKnobsStore.normalizeOboeSharingMode(oboeSharingMode),
+		backgroundMode = RuntimeKnobsStore.normalizeBackgroundMode(backgroundMode),
+		forceGlPipeline = forceGlPipeline,
+		recvmmsgEnabled = recvmmsgEnabled,
+		refreshRatePolicy = RuntimeKnobsStore.normalizeRefreshRatePolicy(refreshRatePolicy)
+	)
+
+	companion object
+	{
+		fun fromRuntimeKnobs(knobs: RuntimeKnobs): SerializedRuntimeKnobs = SerializedRuntimeKnobs(
+			lowLatencyMode = knobs.lowLatencyMode,
+			reorderTimeoutUs = knobs.reorderTimeoutUs,
+			fecEarlyFlush = knobs.fecEarlyFlush,
+			audioBackend = knobs.audioBackend,
+			audioPrefillFrames = knobs.audioPrefillFrames,
+			oboeSharingMode = knobs.oboeSharingMode,
+			backgroundMode = knobs.backgroundMode,
+			forceGlPipeline = knobs.forceGlPipeline,
+			recvmmsgEnabled = knobs.recvmmsgEnabled,
+			refreshRatePolicy = knobs.refreshRatePolicy
+		)
+	}
+}
+
+@JsonClass(generateAdapter = true)
+data class SerializedShaderConfig(
+	@Json(name = "force_gl_pipeline") val forceGlPipeline: Boolean = false,
+	@Json(name = "scale_mode") val scaleMode: String = ScaleMode.FIT.id,
+	@Json(name = "custom_zoom") val customZoom: Float = 1.0f,
+	@Json(name = "shadow_boost_percent") val shadowBoostPercent: Int = 0,
+	@Json(name = "sharpening_mode") val sharpeningMode: String = SharpeningMode.OFF.id,
+	@Json(name = "sharpening_strength") val sharpeningStrength: Float = 0.5f,
+	@Json(name = "debanding_enabled") val debandingEnabled: Boolean = false,
+	@Json(name = "debanding_threshold") val debandingThreshold: Float = 0.35f,
+	@Json(name = "debanding_iterations") val debandingIterations: Int = 2,
+	@Json(name = "brightness") val brightness: Float = 0.0f,
+	@Json(name = "contrast") val contrast: Float = 1.0f,
+	@Json(name = "saturation") val saturation: Float = 1.0f,
+	@Json(name = "gamma") val gamma: Float = 1.0f,
+	@Json(name = "color_temperature") val colorTemperature: Float = 0.0f,
+	@Json(name = "hdr_output") val hdrOutput: Boolean = false
+)
+{
+	fun toShaderConfig(): ShaderConfig = ShaderConfig(
+		forceGlPipeline = forceGlPipeline,
+		scaleMode = ScaleMode.fromId(scaleMode),
+		customZoom = customZoom,
+		shadowBoostPercent = shadowBoostPercent,
+		sharpeningMode = SharpeningMode.fromId(sharpeningMode),
+		sharpeningStrength = sharpeningStrength,
+		debandingEnabled = debandingEnabled,
+		debandingThreshold = debandingThreshold,
+		debandingIterations = debandingIterations,
+		brightness = brightness,
+		contrast = contrast,
+		saturation = saturation,
+		gamma = gamma,
+		colorTemperature = colorTemperature,
+		hdrOutput = hdrOutput
+	)
+
+	companion object
+	{
+		fun fromShaderConfig(config: ShaderConfig): SerializedShaderConfig = SerializedShaderConfig(
+			forceGlPipeline = config.forceGlPipeline,
+			scaleMode = config.scaleMode.id,
+			customZoom = config.customZoom,
+			shadowBoostPercent = config.shadowBoostPercent,
+			sharpeningMode = config.sharpeningMode.id,
+			sharpeningStrength = config.sharpeningStrength,
+			debandingEnabled = config.debandingEnabled,
+			debandingThreshold = config.debandingThreshold,
+			debandingIterations = config.debandingIterations,
+			brightness = config.brightness,
+			contrast = config.contrast,
+			saturation = config.saturation,
+			gamma = config.gamma,
+			colorTemperature = config.colorTemperature,
+			hdrOutput = config.hdrOutput
+		)
+	}
+}
+
+@JsonClass(generateAdapter = true)
 data class SerializedSettings(
 	@Json(name = "registered_hosts") val registeredHosts: List<SerializedRegisteredHost>,
 	@Json(name = "manual_hosts") val manualHosts: List<SerializedManualHost>,
 	@Json(name = "profiles") val profiles: List<SerializedProfile> = emptyList(),
-	@Json(name = "active_profile") val activeProfile: String = ProfileManager.DEFAULT_PROFILE
+	@Json(name = "active_profile") val activeProfile: String = ProfileManager.DEFAULT_PROFILE,
+	@Json(name = "video_presets") val videoPresets: List<VideoPreset> = emptyList(),
+	@Json(name = "active_video_preset_id") val activeVideoPresetId: String? = null,
+	@Json(name = "runtime_knobs") val runtimeKnobs: SerializedRuntimeKnobs? = null,
+	@Json(name = "shader_config") val shaderConfig: SerializedShaderConfig? = null
 )
 {
 	companion object
 	{
-		suspend fun fromDatabase(db: AppDatabase, profileManager: ProfileManager? = null): SerializedSettings
+		suspend fun fromDatabase(
+			db: AppDatabase,
+			profileManager: ProfileManager? = null,
+			videoPresetStore: VideoPresetStore? = null,
+			runtimeKnobsStore: RuntimeKnobsStore? = null,
+			shaderPreferences: ShaderPreferences? = null
+		): SerializedSettings
 		{
 			val registeredHosts = db.registeredHostDao().getAll().first()
 			val manualHosts = db.manualHostDao().getAll().first()
+			val shader = shaderPreferences?.load()
+			val knobs = runtimeKnobsStore?.load()?.let { loaded ->
+				if(shader != null) loaded.copy(forceGlPipeline = shader.forceGlPipeline) else loaded
+			}
 			return SerializedSettings(
 				registeredHosts = registeredHosts.map { SerializedRegisteredHost(it) },
 				manualHosts = manualHosts.map { manualHost ->
@@ -123,7 +249,11 @@ data class SerializedSettings(
 					)
 				},
 				profiles = profileManager?.exportProfiles().orEmpty(),
-				activeProfile = profileManager?.getCurrentProfile() ?: ProfileManager.DEFAULT_PROFILE
+				activeProfile = profileManager?.getCurrentProfile() ?: ProfileManager.DEFAULT_PROFILE,
+				videoPresets = videoPresetStore?.exportCustomPresets().orEmpty(),
+				activeVideoPresetId = videoPresetStore?.getActivePresetId(),
+				runtimeKnobs = knobs?.let { SerializedRuntimeKnobs.fromRuntimeKnobs(it) },
+				shaderConfig = shader?.let { SerializedShaderConfig.fromShaderConfig(it) }
 			)
 		}
 	}
@@ -258,24 +388,77 @@ fun deserializeSettingsFromJson(json: String): SerializedSettings
 		?: throw JsonDataException("Failed to parse settings payload")
 }
 
-suspend fun exportAllSettings(db: AppDatabase, profileManager: ProfileManager? = null): String = withContext(Dispatchers.IO) {
-	val settings = SerializedSettings.fromDatabase(db, profileManager)
+suspend fun exportAllSettings(
+	db: AppDatabase,
+	profileManager: ProfileManager? = null,
+	videoPresetStore: VideoPresetStore? = null,
+	runtimeKnobsStore: RuntimeKnobsStore? = null,
+	shaderPreferences: ShaderPreferences? = null
+): String = withContext(Dispatchers.IO) {
+	val settings = SerializedSettings.fromDatabase(
+		db = db,
+		profileManager = profileManager,
+		videoPresetStore = videoPresetStore,
+		runtimeKnobsStore = runtimeKnobsStore,
+		shaderPreferences = shaderPreferences
+	)
 	serializeSettingsToJson(settings)
+}
+
+fun applyImportedAuxSettings(context: Context, settings: SerializedSettings)
+{
+	val appContext = context.applicationContext
+	val profileManager = ProfileManager.create(appContext)
+	val preferences = Preferences(appContext)
+	val videoPresetStore = VideoPresetStore(appContext)
+	val knobsStore = RuntimeKnobsStore(appContext)
+	val shaderPreferences = ShaderPreferences(appContext)
+
+	if(settings.profiles.isNotEmpty())
+	{
+		profileManager.importProfiles(settings.profiles, settings.activeProfile)
+		val active = profileManager.getCurrentProfile()
+		preferences.applyProfileSettings(profileManager.getProfileSettings(active))
+	}
+	if(settings.videoPresets.isNotEmpty() || settings.activeVideoPresetId != null)
+	{
+		videoPresetStore.importCustomPresets(settings.videoPresets, settings.activeVideoPresetId)
+	}
+	settings.shaderConfig?.let {
+		shaderPreferences.save(it.toShaderConfig())
+	}
+	settings.runtimeKnobs?.let {
+		val restoredKnobs = it.toRuntimeKnobs().let { knobs ->
+			val shaderCfg = settings.shaderConfig
+			if(shaderCfg != null) knobs.copy(forceGlPipeline = shaderCfg.forceGlPipeline) else knobs
+		}
+		knobsStore.save(restoredKnobs)
+	}
+	knobsStore.applyToNative()
 }
 
 fun exportAndShareAllSettings(activity: Activity, scope: CoroutineScope)
 {
 	val db = getDatabase(activity)
 	val profileManager = ProfileManager.create(activity)
+	val videoPresetStore = VideoPresetStore(activity)
+	val runtimeKnobsStore = RuntimeKnobsStore(activity)
+	val shaderPreferences = ShaderPreferences(activity)
 	val dir = File(activity.cacheDir, "export_settings")
 	dir.mkdirs()
 	val file = File(dir, "chiaki-settings.json")
 	scope.launch {
-		val json = exportAllSettings(db, profileManager)
+		val json = exportAllSettings(
+			db = db,
+			profileManager = profileManager,
+			videoPresetStore = videoPresetStore,
+			runtimeKnobsStore = runtimeKnobsStore,
+			shaderPreferences = shaderPreferences
+		)
 		withContext(Dispatchers.IO) {
 			file.writeText(json, Charsets.UTF_8)
 		}
-		val uri = FileProvider.getUriForFile(activity, fileProviderAuthority, file)
+		val uri = FileProvider.getUriForFile(activity, fileProviderAuthority(activity), file)
 		Intent(Intent.ACTION_SEND).also {
 			it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
 			it.type = "application/json"
@@ -324,8 +507,7 @@ fun importSettingsFromUri(activity: Activity, uri: Uri, scope: CoroutineScope)
 			.setPositiveButton(R.string.action_import_import) { _, _ ->
 				scope.launch(Dispatchers.IO) {
 					getDatabase(activity).importDao().import(settings)
-					if(settings.profiles.isNotEmpty())
-						ProfileManager.create(activity).importProfiles(settings.profiles, settings.activeProfile)
+					applyImportedAuxSettings(activity, settings)
 				}
 			}
 			.create()
