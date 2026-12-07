@@ -58,36 +58,51 @@ object ErgonomicTouchGeometry {
 		}
 	}
 
+	fun packStickAxes(
+		dxPx: Float,
+		dyPx: Float,
+		maxRadiusPx: Float,
+		deadzone: Float = 0.08f
+	): Int {
+		if (maxRadiusPx <= 0f) return 0
+		val nx = dxPx / maxRadiusPx
+		val ny = dyPx / maxRadiusPx
+		val r = hypot(nx, ny)
+		val dz = deadzone.coerceIn(0f, 0.99f)
+		if (r <= dz || r == 0f) return 0
+
+		val clampedR = r.coerceAtMost(1f)
+		val scaledMag = ((clampedR - dz) / (1f - dz)).coerceIn(0f, 1f)
+		val ux = nx / r
+		val uy = ny / r
+		val sx = (ux * scaledMag * 32767f).roundToInt().coerceIn(-32767, 32767)
+		val sy = (uy * scaledMag * 32767f).roundToInt().coerceIn(-32767, 32767)
+		return (sx shl 16) or (sy and 0xFFFF)
+	}
+
 	fun computeStickAxes(
 		dxPx: Float,
 		dyPx: Float,
 		maxRadiusPx: Float,
 		deadzone: Float = 0.08f
 	): Pair<Short, Short> {
-		if (maxRadiusPx <= 0f) return 0.toShort() to 0.toShort()
-		val nx = dxPx / maxRadiusPx
-		val ny = dyPx / maxRadiusPx
-		val r = hypot(nx, ny)
-		val dz = deadzone.coerceIn(0f, 0.99f)
-		if (r <= dz || r == 0f) return 0.toShort() to 0.toShort()
-
-		val clampedR = r.coerceAtMost(1f)
-		val scaledMag = ((clampedR - dz) / (1f - dz)).coerceIn(0f, 1f)
-		val ux = nx / r
-		val uy = ny / r
-		val sx = (ux * scaledMag * 32767f).roundToInt().coerceIn(-32767, 32767).toShort()
-		val sy = (uy * scaledMag * 32767f).roundToInt().coerceIn(-32767, 32767).toShort()
-		return sx to sy
+		val packed = packStickAxes(dxPx, dyPx, maxRadiusPx, deadzone)
+		return (packed shr 16).toShort() to packed.toShort()
 	}
 
-	fun mapTouchpadPoint(nx: Float, ny: Float): Pair<UShort, UShort> {
+	fun packTouchpadPoint(nx: Float, ny: Float, ps5Touchpad: Boolean = false): Int {
 		val cx = nx.coerceIn(0f, 1f)
 		val cy = ny.coerceIn(0f, 1f)
-		val maxW = ControllerState.TOUCHPAD_WIDTH.toInt()
-		val maxH = ControllerState.TOUCHPAD_HEIGHT.toInt()
-		val tx = (cx * maxW.toFloat()).roundToInt().coerceIn(0, maxW).toUShort()
-		val ty = (cy * maxH.toFloat()).roundToInt().coerceIn(0, maxH).toUShort()
-		return tx to ty
+		val maxW = if (ps5Touchpad) 1919 else ControllerState.TOUCHPAD_WIDTH.toInt()
+		val maxH = if (ps5Touchpad) 1079 else ControllerState.TOUCHPAD_HEIGHT.toInt()
+		val tx = (cx * maxW.toFloat()).roundToInt().coerceIn(0, maxW)
+		val ty = (cy * maxH.toFloat()).roundToInt().coerceIn(0, maxH)
+		return (tx shl 16) or (ty and 0xFFFF)
+	}
+
+	fun mapTouchpadPoint(nx: Float, ny: Float, ps5Touchpad: Boolean = false): Pair<UShort, UShort> {
+		val packed = packTouchpadPoint(nx, ny, ps5Touchpad)
+		return (packed ushr 16).toUShort() to (packed and 0xFFFF).toUShort()
 	}
 
 	fun resolveVirtualPadVisible(hasPhysicalGamepad: Boolean, userOverride: Boolean?): Boolean =
@@ -110,6 +125,26 @@ object ErgonomicTouchGeometry {
 		if (r <= maxRadiusPx * sprintRadiusFactor) return false
 		val uy = dyPx / r
 		return uy <= upThreshold
+	}
+
+	/**
+	 * Computes linear 0..255 analog trigger pressure when pressing L2/R2 and sliding downward.
+	 * Pressing at origin yields [basePressure], sliding down by [maxSlidePx] reaches 255,
+	 * and sliding up decreases down to 0.
+	 */
+	fun computeAnalogTriggerSlide(
+		dyPx: Float,
+		maxSlidePx: Float,
+		basePressure: Int = 180
+	): UByte {
+		if (maxSlidePx <= 0f) return basePressure.coerceIn(0, 255).toUByte()
+		val ratio = (dyPx / maxSlidePx).coerceIn(-1f, 1f)
+		val value = if (ratio >= 0f) {
+			basePressure + ((255 - basePressure) * ratio).roundToInt()
+		} else {
+			(basePressure * (1f + ratio)).roundToInt()
+		}
+		return value.coerceIn(0, 255).toUByte()
 	}
 
 	private fun normalizedDegrees(dx: Float, dy: Float): Double {

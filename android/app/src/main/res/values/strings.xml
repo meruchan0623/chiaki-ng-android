@@ -204,6 +204,7 @@
     <string name="sharpen_mode_off">Off</string>
     <string name="sharpen_mode_cas">CAS</string>
     <string name="sharpen_mode_rcas">RCAS</string>
+    <string name="sharpen_mode_fsr">FSR 1.0 (Spatial)</string>
     <string name="settings_sharpening_strength">Sharpening Strength</string>
     <string name="settings_debanding">Debanding</string>
     <string name="settings_debanding_summary">Smooth 8-bit color banding gradients with dithered multi-tap filter</string>
@@ -216,7 +217,13 @@
     <string name="settings_reset_video_defaults">Reset Video Defaults</string>
     <string name="settings_no_registered_consoles">No registered consoles yet.</string>
     <string name="settings_dualsense_usb_direct">DualSense USB HID Passthrough</string>
-    <string name="settings_dualsense_usb_direct_summary">Enable adaptive triggers, haptics, and LED control over USB</string>
+    <string name="settings_dualsense_usb_direct_summary">Enable adaptive triggers, haptics, and LED control over USB-C OTG</string>
+    <string name="settings_bt_trigger_haptics_title">Bluetooth Adaptive Trigger Haptics</string>
+    <string name="settings_bt_trigger_haptics_summary">Translate PS5 adaptive trigger detents and weapon pulses into crisp controller haptics over Bluetooth</string>
+    <string name="settings_rumble_gain_title">Vibration Intensity Multiplier</string>
+    <string name="settings_bluetooth_haptics_hint">Bluetooth mode uses 3000 Hz dual-band waveform synthesis, RGB/player LEDs (Android 12+), and adaptive trigger haptics. Native mechanical trigger resistance is blocked by Android BT HID permissions and requires USB-C OTG.</string>
+    <string name="settings_controller_status_label">Connected Controller</string>
+    <string name="settings_controller_status_none">No physical controller detected (Touch / Phone IMU fallback)</string>
     <string name="settings_psn_login_action">Sign in with PSN OAuth2</string>
     <string name="settings_psn_login_hint">PSN OAuth2 ready</string>
     <string name="settings_export_config">Export JSON</string>
@@ -250,6 +257,7 @@
     <string name="action_discovery">Discovery</string>
     <string name="stream_debug_hud">Telemetry Overlay</string>
     <string name="stream_status_gamepad_auto_mic">Physical gamepad connected · Auto mic</string>
+    <string name="stream_status_named_gamepad_auto_mic">%1$s · Auto mic</string>
     <string name="stream_status_touch_auto_mic">Touch control mode · Auto mic</string>
     <string name="stream_action_virtual_pad">Virtual Pad</string>
     <string name="stream_action_visual_adjust">Visual Adjust</string>
@@ -263,4 +271,5 @@
     <string name="preferences_prompt_sleep_on_disconnect_summary">Ask whether to put the PlayStation console into Rest Mode when disconnecting (Enabled by default)</string>
     <string name="action_disconnect_and_sleep">Disconnect &amp; Rest Mode</string>
     <string name="action_disconnect_only">Disconnect Only</string>
+    <string name="preferences_codec_title_h265_hdr">H265 HDR (PS5)</string>
 </resources>

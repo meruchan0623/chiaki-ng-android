@@ -203,6 +203,7 @@
     <string name="sharpen_mode_off">关闭</string>
     <string name="sharpen_mode_cas">CAS 锐化</string>
     <string name="sharpen_mode_rcas">RCAS 锐化</string>
+    <string name="sharpen_mode_fsr">FSR 1.0 空间超分</string>
     <string name="settings_sharpening_strength">锐化强度</string>
     <string name="settings_debanding">去色带（Debanding）</string>
     <string name="settings_debanding_summary">使用多采样抖动滤镜平滑 8-bit 色彩断层</string>
@@ -215,7 +216,13 @@
     <string name="settings_reset_video_defaults">恢复视频默认设置</string>
     <string name="settings_no_registered_consoles">暂无已注册主机。</string>
     <string name="settings_dualsense_usb_direct">DualSense USB HID 直通</string>
-    <string name="settings_dualsense_usb_direct_summary">通过 USB 启用自适应扳机、触觉反馈与灯条控制</string>
+    <string name="settings_dualsense_usb_direct_summary">通过 USB-C OTG 启用自适应扳机、触觉反馈与灯条控制</string>
+    <string name="settings_bt_trigger_haptics_title">蓝牙自适应扳机触觉模拟</string>
+    <string name="settings_bt_trigger_haptics_summary">蓝牙连接时将 PS5 扳机阻尼、击发临界点与连发震动合成为精细触觉反馈</string>
+    <string name="settings_rumble_gain_title">震动强度放大倍数</string>
+    <string name="settings_bluetooth_haptics_hint">蓝牙手柄现已支持 3000 Hz 高低频分离多步波形震动、RGB/玩家灯条（Android 12+）与自适应扳机触觉模拟；原生机械扳机阻力受 Android 蓝牙 HID 权限隔离限制，需 USB-C OTG。</string>
+    <string name="settings_controller_status_label">当前手柄连接</string>
+    <string name="settings_controller_status_none">未检测到实体手柄（使用触屏 / 手机体感）</string>
     <string name="settings_psn_login_action">使用 PSN OAuth2 登录</string>
     <string name="settings_psn_login_hint">PSN OAuth2 已就绪</string>
     <string name="settings_export_config">导出 JSON 配置</string>
@@ -249,6 +256,7 @@
     <string name="action_discovery">发现</string>
     <string name="stream_debug_hud">调试信息悬浮条</string>
     <string name="stream_status_gamepad_auto_mic">实体手柄已连接 · 麦克风自动</string>
+    <string name="stream_status_named_gamepad_auto_mic">%1$s · 麦克风自动</string>
     <string name="stream_status_touch_auto_mic">触屏控制模式 · 麦克风自动</string>
     <string name="stream_action_virtual_pad">虚拟按键</string>
     <string name="stream_action_visual_adjust">画面调整</string>
@@ -261,4 +269,5 @@
     <string name="preferences_prompt_sleep_on_disconnect_summary">退出远控时弹出提示，可选择让 PS 主机进入待机模式（默认开启）</string>
     <string name="action_disconnect_and_sleep">断开并待机</string>
     <string name="action_disconnect_only">仅断开</string>
+    <string name="preferences_codec_title_h265_hdr">H265 HDR（PS5 原画）</string>
 </resources>

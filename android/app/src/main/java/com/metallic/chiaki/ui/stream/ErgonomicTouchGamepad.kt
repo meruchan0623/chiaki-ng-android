@@ -35,6 +35,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,7 +50,6 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
-import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -89,12 +89,43 @@ private fun TouchZoneKind.toControlId(): ControlId? = when (this) {
     else -> null
 }
 
-private data class ActivePointer(
+private val MENU_DOT_OFFSETS = floatArrayOf(-7f, 0f, 7f)
+
+private class ActivePointer(
+    val pointerIdValue: Long,
     val zone: TouchZoneKind,
     val origin: Offset,
-    val current: Offset,
-    val touchSlotId: UByte = 0u
+    var current: Offset,
+    val touchSlotId: UByte = 0u,
+    val touchSlotIdx: Int = -1
 )
+
+private fun findActivePointerIndex(pointers: List<ActivePointer>, idValue: Long): Int {
+    for (i in pointers.indices) {
+        if (pointers[i].pointerIdValue == idValue) return i
+    }
+    return -1
+}
+
+private fun allocateTouchpadSlotIdx(pointers: List<ActivePointer>): Int {
+    var slot0Used = false
+    var slot1Used = false
+    for (i in pointers.indices) {
+        val ptr = pointers[i]
+        if (ptr.zone == TouchZoneKind.TOUCHPAD) {
+            if (ptr.touchSlotIdx == 0) slot0Used = true
+            else if (ptr.touchSlotIdx == 1) slot1Used = true
+        }
+    }
+    return when {
+        !slot0Used -> 0
+        !slot1Used -> 1
+        else -> -1
+    }
+}
+
+private fun Rect.containsWithSlop(pos: Offset, slopX: Float, slopY: Float): Boolean =
+    pos.x >= (left - slopX) && pos.x <= (right + slopX) && pos.y >= (top - slopY) && pos.y <= (bottom + slopY)
 
 private data class PadLayout(
     val width: Float,
@@ -120,6 +151,18 @@ private data class PadLayout(
     val tpClickRect: Rect,
     val touchpadRect: Rect
 )
+
+private class PadCanvasCache {
+    val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.DEFAULT_BOLD
+    }
+    val dpadUpPath = Path()
+    val dpadDownPath = Path()
+    val dpadLeftPath = Path()
+    val dpadRightPath = Path()
+    val trianglePath = Path()
+}
 
 private fun centeredRect(cx: Float, cy: Float, w: Float, h: Float, maxW: Float, maxH: Float): Rect {
     val halfW = w / 2f
@@ -165,7 +208,6 @@ private fun computePadLayout(w: Float, h: Float, density: Float, config: TouchLa
     val faceRadius = min(h * 0.215f, 96f * density) * faceP.scale
     val faceCenter = clampedCenter(faceP.xPct * w, faceP.yPct * h, faceRadius, w, h)
 
-    // Top-center micro-pill bar: SHARE · PS · ⋯ · OPT · TP
     val pillW = 46f * density
     val pillH = 26f * density
     val pillGap = 8f * density
@@ -180,10 +222,10 @@ private fun computePadLayout(w: Float, h: Float, density: Float, config: TouchLa
     val tpClickRect = Rect(optionsRect.right + pillGap, barY, optionsRect.right + pillGap + pillW, barY + pillH)
 
     val touchpadRect = Rect(
-        left = w * 0.28f,
+        left = w * 0.26f,
         top = barY + pillH + 10f * density,
-        right = w * 0.72f,
-        bottom = h * 0.78f
+        right = w * 0.74f,
+        bottom = h * 0.82f
     )
 
     return PadLayout(
@@ -212,27 +254,29 @@ private fun computePadLayout(w: Float, h: Float, density: Float, config: TouchLa
     )
 }
 
-private fun hitTestZone(pos: Offset, layout: PadLayout, touchpadOnly: Boolean, editMode: Boolean): TouchZoneKind? {
+private fun hitTestZone(pos: Offset, layout: PadLayout, density: Float, touchpadOnly: Boolean, editMode: Boolean): TouchZoneKind? {
+    val pillSlopX = 3f * density
+    val pillSlopY = 5f * density
     if (!editMode) {
-        if (layout.menuRect.contains(pos)) return TouchZoneKind.MENU
-        if (layout.shareRect.contains(pos)) return TouchZoneKind.SHARE
-        if (layout.psRect.contains(pos)) return TouchZoneKind.PS
-        if (layout.optionsRect.contains(pos)) return TouchZoneKind.OPTIONS
-        if (layout.tpClickRect.contains(pos)) return TouchZoneKind.TP_CLICK
+        if (layout.menuRect.containsWithSlop(pos, pillSlopX, pillSlopY)) return TouchZoneKind.MENU
+        if (layout.shareRect.containsWithSlop(pos, pillSlopX, pillSlopY)) return TouchZoneKind.SHARE
+        if (layout.psRect.containsWithSlop(pos, pillSlopX, pillSlopY)) return TouchZoneKind.PS
+        if (layout.optionsRect.containsWithSlop(pos, pillSlopX, pillSlopY)) return TouchZoneKind.OPTIONS
+        if (layout.tpClickRect.containsWithSlop(pos, pillSlopX, pillSlopY)) return TouchZoneKind.TP_CLICK
     }
 
     if (!touchpadOnly || editMode) {
-        if (layout.l2Rect.contains(pos)) return TouchZoneKind.L2
-        if (layout.l1Rect.contains(pos)) return TouchZoneKind.L1
-        if (layout.r2Rect.contains(pos)) return TouchZoneKind.R2
-        if (layout.r1Rect.contains(pos)) return TouchZoneKind.R1
-        if (layout.l3Rect.contains(pos)) return TouchZoneKind.L3
-        if (layout.r3Rect.contains(pos)) return TouchZoneKind.R3
+        if (layout.l2Rect.containsWithSlop(pos, pillSlopX, pillSlopY)) return TouchZoneKind.L2
+        if (layout.l1Rect.containsWithSlop(pos, pillSlopX, pillSlopY)) return TouchZoneKind.L1
+        if (layout.r2Rect.containsWithSlop(pos, pillSlopX, pillSlopY)) return TouchZoneKind.R2
+        if (layout.r1Rect.containsWithSlop(pos, pillSlopX, pillSlopY)) return TouchZoneKind.R1
+        if (layout.l3Rect.containsWithSlop(pos, pillSlopX, pillSlopY)) return TouchZoneKind.L3
+        if (layout.r3Rect.containsWithSlop(pos, pillSlopX, pillSlopY)) return TouchZoneKind.R3
 
         if (hypot(pos.x - layout.dpadCenter.x, pos.y - layout.dpadCenter.y) <= layout.dpadRadius * 1.15f) {
             return TouchZoneKind.DPAD
         }
-        if (hypot(pos.x - layout.faceCenter.x, pos.y - layout.faceCenter.y) <= layout.faceRadius * 1.15f) {
+        if (hypot(pos.x - layout.faceCenter.x, pos.y - layout.faceCenter.y) <= layout.faceRadius * 1.18f) {
             return TouchZoneKind.FACE
         }
         if (hypot(pos.x - layout.leftStickCenter.x, pos.y - layout.leftStickCenter.y) <= layout.leftStickRadius * 1.2f) {
@@ -259,18 +303,23 @@ fun ErgonomicTouchGamepad(
     onUpdateLayout: (TouchLayoutConfig) -> Unit,
     onResetLayout: () -> Unit,
     onFinishEdit: () -> Unit,
+    ps5Touchpad: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val view = LocalView.current
     val density = LocalDensity.current.density
+    val canvasCache = remember { PadCanvasCache() }
 
-    var activePointers by remember { mutableStateOf<Map<PointerId, ActivePointer>>(emptyMap()) }
-    var lastInteractionMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    val activePointers = remember { ArrayList<ActivePointer>(8) }
+    val touchStateBuffers = remember { arrayOf(ControllerState(), ControllerState()) }
+    var touchStateBufferIdx = remember { 0 }
+    var hasActivePointers by remember { mutableStateOf(false) }
+    var drawVersion by remember { mutableLongStateOf(0L) }
     var isIdle by remember { mutableStateOf(false) }
     var selectedControlId by remember { mutableStateOf(ControlId.LS) }
 
-    LaunchedEffect(lastInteractionMs, activePointers.isEmpty(), isEditMode) {
-        if (isEditMode || activePointers.isNotEmpty()) {
+    LaunchedEffect(hasActivePointers, isEditMode) {
+        if (isEditMode || hasActivePointers) {
             isIdle = false
         } else {
             delay(3000L)
@@ -282,7 +331,7 @@ fun ErgonomicTouchGamepad(
     val targetAlpha by animateFloatAsState(
         targetValue = when {
             isEditMode -> 0.92f
-            isIdle && activePointers.isEmpty() -> (baseOpacity * 0.54f).coerceIn(0.22f, 0.55f)
+            isIdle && !hasActivePointers -> (baseOpacity * 0.54f).coerceIn(0.22f, 0.55f)
             else -> baseOpacity
         },
         animationSpec = tween(durationMillis = 220),
@@ -300,7 +349,16 @@ fun ErgonomicTouchGamepad(
             computePadLayout(widthPx, heightPx, density, layoutConfig)
         }
 
-        fun synthesizeAndEmit(pointers: Map<PointerId, ActivePointer>) {
+        // CRITICAL: keep latest layout & layoutConfig inside pointerInput via rememberUpdatedState
+        // so dragging a control in Edit Mode does NOT restart pointerInput and interrupt the gesture!
+        val latestLayout by rememberUpdatedState(layout)
+        val latestConfig by rememberUpdatedState(layoutConfig)
+        val latestOnUpdateLayout by rememberUpdatedState(onUpdateLayout)
+        val latestOnControllerStateChange by rememberUpdatedState(onControllerStateChange)
+        val latestOnToggleMenu by rememberUpdatedState(onToggleMenu)
+
+        fun synthesizeAndEmit(pointers: List<ActivePointer>) {
+            val curLayout = latestLayout
             var buttons = 0u
             var l2: UByte = 0u
             var r2: UByte = 0u
@@ -308,14 +366,30 @@ fun ErgonomicTouchGamepad(
             var leftY: Short = 0
             var rightX: Short = 0
             var rightY: Short = 0
-            val touches = mutableListOf<ControllerTouch>()
+            val state = touchStateBuffers[touchStateBufferIdx]
+            touchStateBufferIdx = touchStateBufferIdx xor 1
+            var usedSlotsMask = 0
+            val triggerSlideMaxPx = 44f * density
 
-            pointers.values.forEach { ptr ->
+            for (i in pointers.indices) {
+                val ptr = pointers[i]
                 when (ptr.zone) {
-                    TouchZoneKind.L2 -> l2 = 255u
+                    TouchZoneKind.L2 -> {
+                        val v = ErgonomicTouchGeometry.computeAnalogTriggerSlide(
+                            dyPx = ptr.current.y - ptr.origin.y,
+                            maxSlidePx = triggerSlideMaxPx
+                        )
+                        if (v > l2) l2 = v
+                    }
                     TouchZoneKind.L1 -> buttons = buttons or ControllerState.BUTTON_L1
                     TouchZoneKind.R1 -> buttons = buttons or ControllerState.BUTTON_R1
-                    TouchZoneKind.R2 -> r2 = 255u
+                    TouchZoneKind.R2 -> {
+                        val v = ErgonomicTouchGeometry.computeAnalogTriggerSlide(
+                            dyPx = ptr.current.y - ptr.origin.y,
+                            maxSlidePx = triggerSlideMaxPx
+                        )
+                        if (v > r2) r2 = v
+                    }
                     TouchZoneKind.L3 -> buttons = buttons or ControllerState.BUTTON_L3
                     TouchZoneKind.R3 -> buttons = buttons or ControllerState.BUTTON_R3
                     TouchZoneKind.SHARE -> buttons = buttons or ControllerState.BUTTON_SHARE
@@ -323,190 +397,254 @@ fun ErgonomicTouchGamepad(
                     TouchZoneKind.OPTIONS -> buttons = buttons or ControllerState.BUTTON_OPTIONS
                     TouchZoneKind.TP_CLICK -> buttons = buttons or ControllerState.BUTTON_TOUCHPAD
                     TouchZoneKind.DPAD -> {
-                        val dx = (ptr.current.x - layout.dpadCenter.x) / layout.dpadRadius
-                        val dy = (ptr.current.y - layout.dpadCenter.y) / layout.dpadRadius
+                        val dx = (ptr.current.x - curLayout.dpadCenter.x) / curLayout.dpadRadius
+                        val dy = (ptr.current.y - curLayout.dpadCenter.y) / curLayout.dpadRadius
                         buttons = buttons or ErgonomicTouchGeometry.computeDpadMask(dx, dy)
                     }
                     TouchZoneKind.FACE -> {
-                        val dx = (ptr.current.x - layout.faceCenter.x) / layout.faceRadius
-                        val dy = (ptr.current.y - layout.faceCenter.y) / layout.faceRadius
+                        val dx = (ptr.current.x - curLayout.faceCenter.x) / curLayout.faceRadius
+                        val dy = (ptr.current.y - curLayout.faceCenter.y) / curLayout.faceRadius
                         buttons = buttons or ErgonomicTouchGeometry.computeFaceButtonsMask(
                             dx = dx,
                             dy = dy,
+                            deadzone = 0.16f,
                             swapCrossMoon = swapCrossMoon
                         )
                     }
                     TouchZoneKind.LEFT_STICK -> {
-                        val dynamicCenter = Offset(
-                            layout.leftStickCenter.x * 0.6f + ptr.origin.x * 0.4f,
-                            layout.leftStickCenter.y * 0.6f + ptr.origin.y * 0.4f
-                        )
-                        val dxPx = ptr.current.x - dynamicCenter.x
-                        val dyPx = ptr.current.y - dynamicCenter.y
-                        val (ax, ay) = ErgonomicTouchGeometry.computeStickAxes(
+                        val dynX = curLayout.leftStickCenter.x * 0.6f + ptr.origin.x * 0.4f
+                        val dynY = curLayout.leftStickCenter.y * 0.6f + ptr.origin.y * 0.4f
+                        val dxPx = ptr.current.x - dynX
+                        val dyPx = ptr.current.y - dynY
+                        val packed = ErgonomicTouchGeometry.packStickAxes(
                             dxPx = dxPx,
                             dyPx = dyPx,
-                            maxRadiusPx = layout.leftStickRadius
+                            maxRadiusPx = curLayout.leftStickRadius
                         )
-                        leftX = ax
-                        leftY = ay
-                        if (ErgonomicTouchGeometry.isLeftStickSprintLocked(dxPx, dyPx, layout.leftStickRadius)) {
+                        leftX = (packed shr 16).toShort()
+                        leftY = packed.toShort()
+                        if (ErgonomicTouchGeometry.isLeftStickSprintLocked(dxPx, dyPx, curLayout.leftStickRadius)) {
                             buttons = buttons or ControllerState.BUTTON_L3
                         }
                     }
                     TouchZoneKind.RIGHT_STICK -> {
-                        val dynamicCenter = Offset(
-                            layout.rightStickCenter.x * 0.6f + ptr.origin.x * 0.4f,
-                            layout.rightStickCenter.y * 0.6f + ptr.origin.y * 0.4f
+                        val dynX = curLayout.rightStickCenter.x * 0.6f + ptr.origin.x * 0.4f
+                        val dynY = curLayout.rightStickCenter.y * 0.6f + ptr.origin.y * 0.4f
+                        val packed = ErgonomicTouchGeometry.packStickAxes(
+                            dxPx = ptr.current.x - dynX,
+                            dyPx = ptr.current.y - dynY,
+                            maxRadiusPx = curLayout.rightStickRadius
                         )
-                        val (ax, ay) = ErgonomicTouchGeometry.computeStickAxes(
-                            dxPx = ptr.current.x - dynamicCenter.x,
-                            dyPx = ptr.current.y - dynamicCenter.y,
-                            maxRadiusPx = layout.rightStickRadius
-                        )
-                        rightX = ax
-                        rightY = ay
+                        rightX = (packed shr 16).toShort()
+                        rightY = packed.toShort()
                     }
                     TouchZoneKind.TOUCHPAD -> {
-                        val nx = (ptr.current.x - layout.touchpadRect.left) / layout.touchpadRect.width.coerceAtLeast(1f)
-                        val ny = (ptr.current.y - layout.touchpadRect.top) / layout.touchpadRect.height.coerceAtLeast(1f)
-                        val (tx, ty) = ErgonomicTouchGeometry.mapTouchpadPoint(nx, ny)
-                        touches.add(ControllerTouch(tx, ty, ptr.touchSlotId.toByte()))
+                        val slotIdx = ptr.touchSlotIdx
+                        if (slotIdx in 0..1) {
+                            val nx = (ptr.current.x - curLayout.touchpadRect.left) / curLayout.touchpadRect.width.coerceAtLeast(1f)
+                            val ny = (ptr.current.y - curLayout.touchpadRect.top) / curLayout.touchpadRect.height.coerceAtLeast(1f)
+                            val packed = ErgonomicTouchGeometry.packTouchpadPoint(nx, ny, ps5Touchpad = ps5Touchpad)
+                            val slotTouch = state.touches[slotIdx]
+                            slotTouch.x = (packed ushr 16).toUShort()
+                            slotTouch.y = (packed and 0xFFFF).toUShort()
+                            slotTouch.id = ptr.touchSlotId.toByte()
+                            usedSlotsMask = usedSlotsMask or (1 shl slotIdx)
+                        }
                     }
                     TouchZoneKind.MENU -> Unit
                 }
             }
 
-            val state = ControllerState(
-                buttons = buttons,
-                l2State = l2,
-                r2State = r2,
-                leftX = leftX,
-                leftY = leftY,
-                rightX = rightX,
-                rightY = rightY
-            )
-            touches.take(2).forEachIndexed { idx, t ->
-                state.touches[idx] = t
+            state.buttons = buttons
+            state.l2State = l2
+            state.r2State = r2
+            state.leftX = leftX
+            state.leftY = leftY
+            state.rightX = rightX
+            state.rightY = rightY
+            for (slotIdx in 0 until 2) {
+                if ((usedSlotsMask and (1 shl slotIdx)) == 0) {
+                    state.touches[slotIdx].id = -1
+                    state.touches[slotIdx].x = 0u
+                    state.touches[slotIdx].y = 0u
+                }
             }
-            onControllerStateChange(state)
+            latestOnControllerStateChange(state)
         }
 
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(layout, isEditMode, touchpadOnly, swapCrossMoon, buttonHapticEnabled, layoutConfig) {
+                .pointerInput(isEditMode, touchpadOnly, swapCrossMoon, buttonHapticEnabled, ps5Touchpad, widthPx, heightPx) {
                     var nextTouchSlot = 0
                     var draggingControl: ControlId? = null
-                    awaitPointerEventScope {
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            if (isEditMode) {
-                                val change = event.changes.firstOrNull() ?: continue
-                                if (change.pressed) {
-                                    if (draggingControl == null) {
-                                        val hit = hitTestZone(change.position, layout, touchpadOnly = false, editMode = true)
-                                            ?.toControlId()
-                                        if (hit != null) {
-                                            draggingControl = hit
-                                            selectedControlId = hit
+                    try {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val curLayout = latestLayout
+                                val curConfig = latestConfig
+
+                                if (isEditMode) {
+                                    val change = event.changes.firstOrNull() ?: continue
+                                    if (change.pressed) {
+                                        if (draggingControl == null) {
+                                            val hit = hitTestZone(change.position, curLayout, density, touchpadOnly = false, editMode = true)
+                                                ?.toControlId()
+                                            if (hit != null) {
+                                                draggingControl = hit
+                                                selectedControlId = hit
+                                                change.consume()
+                                            }
+                                        } else {
+                                            val id = draggingControl!!
+                                            val curPlacement = curConfig.placement(id)
+                                            val nx = (change.position.x / widthPx).coerceIn(0.04f, 0.96f)
+                                            val ny = (change.position.y / heightPx).coerceIn(0.06f, 0.92f)
+                                            latestOnUpdateLayout(curConfig.withPlacement(id, curPlacement.copy(xPct = nx, yPct = ny)))
                                             change.consume()
                                         }
                                     } else {
-                                        val id = draggingControl!!
-                                        val cur = layoutConfig.placement(id)
-                                        val nx = (change.position.x / widthPx).coerceIn(0.04f, 0.96f)
-                                        val ny = (change.position.y / heightPx).coerceIn(0.06f, 0.92f)
-                                        onUpdateLayout(layoutConfig.withPlacement(id, cur.copy(xPct = nx, yPct = ny)))
-                                        change.consume()
+                                        draggingControl = null
                                     }
-                                } else {
-                                    draggingControl = null
+                                    continue
                                 }
-                                continue
-                            }
 
-                            val updated = activePointers.toMutableMap()
-                            var changed = false
+                                var changed = false
 
-                            event.changes.forEach { change ->
-                                val id = change.id
-                                if (change.pressed) {
-                                    val existing = updated[id]
-                                    if (existing == null) {
-                                        val zone = hitTestZone(change.position, layout, touchpadOnly, editMode = false)
-                                        if (zone != null) {
-                                            change.consume()
-                                            changed = true
-                                            lastInteractionMs = System.currentTimeMillis()
-                                            if (buttonHapticEnabled) {
-                                                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                val changes = event.changes
+                                for (cIdx in changes.indices) {
+                                    val change = changes[cIdx]
+                                    val idValue = change.id.value
+                                    val ptrIdx = findActivePointerIndex(activePointers, idValue)
+                                    if (change.pressed) {
+                                        if (ptrIdx < 0) {
+                                            val zone = hitTestZone(change.position, curLayout, density, touchpadOnly, editMode = false)
+                                            if (zone != null) {
+                                                change.consume()
+                                                changed = true
+                                                if (buttonHapticEnabled) {
+                                                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                                }
+                                                if (zone == TouchZoneKind.MENU) {
+                                                    latestOnToggleMenu()
+                                                } else {
+                                                    val slotIdx = if (zone == TouchZoneKind.TOUCHPAD) {
+                                                        allocateTouchpadSlotIdx(activePointers)
+                                                    } else -1
+                                                    if (zone != TouchZoneKind.TOUCHPAD || slotIdx >= 0) {
+                                                        val slotId = if (zone == TouchZoneKind.TOUCHPAD) {
+                                                            (nextTouchSlot++ and 0x7F).toUByte()
+                                                        } else 0u
+                                                        activePointers.add(
+                                                            ActivePointer(
+                                                                pointerIdValue = idValue,
+                                                                zone = zone,
+                                                                origin = change.position,
+                                                                current = change.position,
+                                                                touchSlotId = slotId,
+                                                                touchSlotIdx = slotIdx
+                                                            )
+                                                        )
+                                                    }
+                                                }
                                             }
-                                            if (zone == TouchZoneKind.MENU) {
-                                                onToggleMenu()
-                                            } else {
-                                                val slot = if (zone == TouchZoneKind.TOUCHPAD) {
-                                                    (nextTouchSlot++ and 0x7F).toUByte()
-                                                } else 0u
-                                                updated[id] = ActivePointer(zone, change.position, change.position, slot)
+                                        } else {
+                                            val existing = activePointers[ptrIdx]
+                                            change.consume()
+                                            if (existing.current != change.position) {
+                                                existing.current = change.position
+                                                changed = true
                                             }
                                         }
-                                    } else {
+                                    } else if (ptrIdx >= 0) {
+                                        activePointers.removeAt(ptrIdx)
                                         change.consume()
-                                        updated[id] = existing.copy(current = change.position)
                                         changed = true
                                     }
-                                } else if (updated.containsKey(id)) {
-                                    change.consume()
-                                    updated.remove(id)
-                                    changed = true
+                                }
+
+                                if (changed) {
+                                    // Emit controller state FIRST before invalidating Canvas draw phase
+                                    synthesizeAndEmit(activePointers)
+                                    val nowHasPointers = activePointers.isNotEmpty()
+                                    if (hasActivePointers != nowHasPointers) {
+                                        hasActivePointers = nowHasPointers
+                                    }
+                                    drawVersion++
                                 }
                             }
-
-                            if (changed) {
-                                activePointers = updated
-                                synthesizeAndEmit(updated)
-                            }
+                        }
+                    } finally {
+                        if (activePointers.isNotEmpty()) {
+                            activePointers.clear()
+                            synthesizeAndEmit(activePointers)
+                            hasActivePointers = false
+                            drawVersion++
                         }
                     }
                 }
         ) {
-            val activeZones = activePointers.values.map { it.zone }.toSet()
+            // Read drawVersion inside draw scope only so pointer moves invalidate draw without recomposing
+            @Suppress("UNUSED_VARIABLE")
+            val frameTick = drawVersion
+            var activeZoneMask = 0
+            var l2Ptr: ActivePointer? = null
+            var r2Ptr: ActivePointer? = null
+            var lsPtr: ActivePointer? = null
+            var rsPtr: ActivePointer? = null
+            for (i in activePointers.indices) {
+                val ptr = activePointers[i]
+                activeZoneMask = activeZoneMask or (1 shl ptr.zone.ordinal)
+                when (ptr.zone) {
+                    TouchZoneKind.L2 -> if (l2Ptr == null) l2Ptr = ptr
+                    TouchZoneKind.R2 -> if (r2Ptr == null) r2Ptr = ptr
+                    TouchZoneKind.LEFT_STICK -> if (lsPtr == null) lsPtr = ptr
+                    TouchZoneKind.RIGHT_STICK -> if (rsPtr == null) rsPtr = ptr
+                    else -> Unit
+                }
+            }
             val strokeColor = ObsidianColors.TextPrimary.copy(alpha = targetAlpha * 0.72f)
             val accentColor = ObsidianColors.FocusRing.copy(alpha = targetAlpha)
             val fillIdle = ObsidianColors.Surface.copy(alpha = targetAlpha * 0.44f)
             val fillActive = ObsidianColors.Primary.copy(alpha = targetAlpha * 0.58f)
 
-            fun isHighlighted(id: ControlId, zone: TouchZoneKind): Boolean =
-                (isEditMode && selectedControlId == id) || (zone in activeZones)
+            fun isZoneActive(zone: TouchZoneKind): Boolean =
+                (activeZoneMask and (1 shl zone.ordinal)) != 0
 
-            // Top-center micro-pills: SHARE · PS · ⋯ · OPT · TP
+            fun isHighlighted(id: ControlId, zone: TouchZoneKind): Boolean =
+                (isEditMode && selectedControlId == id) || isZoneActive(zone)
+
             if (!isEditMode) {
-                drawPillZone(layout.shareRect, "SHARE", TouchZoneKind.SHARE in activeZones, fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density, 9.5f)
-                drawPillZone(layout.psRect, "PS", TouchZoneKind.PS in activeZones, fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density, 10.5f)
-                drawPillZone(layout.menuRect, "", TouchZoneKind.MENU in activeZones, fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density, 10f)
-                drawPillZone(layout.optionsRect, "OPT", TouchZoneKind.OPTIONS in activeZones, fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density, 10f)
-                drawPillZone(layout.tpClickRect, "TP", TouchZoneKind.TP_CLICK in activeZones, fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density, 10f)
+                drawPillZone(canvasCache, layout.shareRect, "SHARE", isZoneActive(TouchZoneKind.SHARE), fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density, 9.5f)
+                drawPillZone(canvasCache, layout.psRect, "PS", isZoneActive(TouchZoneKind.PS), fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density, 10.5f)
+                drawPillZone(canvasCache, layout.menuRect, "", isZoneActive(TouchZoneKind.MENU), fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density, 10f)
+                drawPillZone(canvasCache, layout.optionsRect, "OPT", isZoneActive(TouchZoneKind.OPTIONS), fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density, 10f)
+                drawPillZone(canvasCache, layout.tpClickRect, "TP", isZoneActive(TouchZoneKind.TP_CLICK), fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density, 10f)
 
                 val menuY = layout.menuRect.center.y
                 val menuX = layout.menuRect.center.x
-                for (dx in listOf(-7f, 0f, 7f)) {
+                for (dx in MENU_DOT_OFFSETS) {
                     drawCircle(color = strokeColor, radius = 2f * density, center = Offset(menuX + dx * density, menuY))
                 }
             }
 
             if (!touchpadOnly || isEditMode) {
-                // Top staggered shoulder triggers L2/L1 & R1/R2
-                drawPillZone(layout.l2Rect, "L2", isHighlighted(ControlId.L2, TouchZoneKind.L2), fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density, 11.5f)
-                drawPillZone(layout.l1Rect, "L1", isHighlighted(ControlId.L1, TouchZoneKind.L1), fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density, 11f)
-                drawPillZone(layout.r1Rect, "R1", isHighlighted(ControlId.R1, TouchZoneKind.R1), fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density, 11f)
-                drawPillZone(layout.r2Rect, "R2", isHighlighted(ControlId.R2, TouchZoneKind.R2), fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density, 11.5f)
+                val l2Frac = l2Ptr?.let {
+                    ErgonomicTouchGeometry.computeAnalogTriggerSlide(it.current.y - it.origin.y, 44f * density).toFloat() / 255f
+                } ?: 0f
+                val r2Frac = r2Ptr?.let {
+                    ErgonomicTouchGeometry.computeAnalogTriggerSlide(it.current.y - it.origin.y, 44f * density).toFloat() / 255f
+                } ?: 0f
 
-                // L3 / R3 micro pills
-                drawPillZone(layout.l3Rect, "L3", isHighlighted(ControlId.L3, TouchZoneKind.L3), fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density, 10f)
-                drawPillZone(layout.r3Rect, "R3", isHighlighted(ControlId.R3, TouchZoneKind.R3), fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density, 10f)
+                drawTriggerZone(canvasCache, layout.l2Rect, "L2", isHighlighted(ControlId.L2, TouchZoneKind.L2), l2Frac, fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density)
+                drawPillZone(canvasCache, layout.l1Rect, "L1", isHighlighted(ControlId.L1, TouchZoneKind.L1), fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density, 11f)
+                drawPillZone(canvasCache, layout.r1Rect, "R1", isHighlighted(ControlId.R1, TouchZoneKind.R1), fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density, 11f)
+                drawTriggerZone(canvasCache, layout.r2Rect, "R2", isHighlighted(ControlId.R2, TouchZoneKind.R2), r2Frac, fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density)
 
-                // Compact 8-way D-Pad with 4 crisp directional arrows
+                drawPillZone(canvasCache, layout.l3Rect, "L3", isHighlighted(ControlId.L3, TouchZoneKind.L3), fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density, 10f)
+                drawPillZone(canvasCache, layout.r3Rect, "R3", isHighlighted(ControlId.R3, TouchZoneKind.R3), fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density, 10f)
+
                 val dpadActive = isHighlighted(ControlId.DPAD, TouchZoneKind.DPAD)
                 drawCircle(color = if (dpadActive) fillActive else fillIdle, radius = layout.dpadRadius, center = layout.dpadCenter)
                 drawCircle(
@@ -515,9 +653,8 @@ fun ErgonomicTouchGamepad(
                     center = layout.dpadCenter,
                     style = Stroke(width = (if (dpadActive) 2.2f else 1.5f) * density)
                 )
-                drawDpadArrows(layout.dpadCenter, layout.dpadRadius, strokeColor, density)
+                drawDpadArrows(canvasCache, layout.dpadCenter, layout.dpadRadius, strokeColor)
 
-                // Larger PS Classic Diamond Face Buttons (△ ○ × □ pure vector geometry)
                 val faceActive = isHighlighted(ControlId.FACE, TouchZoneKind.FACE)
                 drawCircle(color = if (faceActive) fillActive else fillIdle, radius = layout.faceRadius, center = layout.faceCenter)
                 drawCircle(
@@ -528,14 +665,19 @@ fun ErgonomicTouchGamepad(
                 )
                 val btnOffset = layout.faceRadius * 0.56f
                 val symSize = layout.faceRadius * 0.24f
-                drawTriangleSymbol(Offset(layout.faceCenter.x, layout.faceCenter.y - btnOffset), symSize, Color(0xFF4ADE80).copy(alpha = targetAlpha), density)
-                drawCircle(color = Color(0xFFF87171).copy(alpha = targetAlpha), radius = symSize * 0.68f, center = Offset(layout.faceCenter.x + btnOffset, layout.faceCenter.y), style = Stroke(width = 2.0f * density))
-                drawCrossSymbol(Offset(layout.faceCenter.x, layout.faceCenter.y + btnOffset), symSize * 0.62f, Color(0xFF60A5FA).copy(alpha = targetAlpha), density)
+                drawTriangleSymbol(canvasCache.trianglePath, Offset(layout.faceCenter.x, layout.faceCenter.y - btnOffset), symSize, Color(0xFF4ADE80).copy(alpha = targetAlpha), density)
+                val rightCenter = Offset(layout.faceCenter.x + btnOffset, layout.faceCenter.y)
+                val bottomCenter = Offset(layout.faceCenter.x, layout.faceCenter.y + btnOffset)
+                if (swapCrossMoon) {
+                    drawCrossSymbol(rightCenter, symSize * 0.62f, Color(0xFF60A5FA).copy(alpha = targetAlpha), density)
+                    drawCircle(color = Color(0xFFF87171).copy(alpha = targetAlpha), radius = symSize * 0.68f, center = bottomCenter, style = Stroke(width = 2.0f * density))
+                } else {
+                    drawCircle(color = Color(0xFFF87171).copy(alpha = targetAlpha), radius = symSize * 0.68f, center = rightCenter, style = Stroke(width = 2.0f * density))
+                    drawCrossSymbol(bottomCenter, symSize * 0.62f, Color(0xFF60A5FA).copy(alpha = targetAlpha), density)
+                }
                 drawSquareSymbol(Offset(layout.faceCenter.x - btnOffset, layout.faceCenter.y), symSize * 0.62f, Color(0xFFF472B6).copy(alpha = targetAlpha), density)
 
-                // Larger Left & Right Analog Sticks with subtle L / R labels + L3 Sprint Lock indicator
-                val lsPtr = activePointers.values.firstOrNull { it.zone == TouchZoneKind.LEFT_STICK }
-                drawAnalogStick(layout.leftStickCenter, layout.leftStickRadius, "L", lsPtr, isEditMode && selectedControlId == ControlId.LS, fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density)
+                drawAnalogStick(canvasCache, layout.leftStickCenter, layout.leftStickRadius, "L", lsPtr, isEditMode && selectedControlId == ControlId.LS, fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density)
                 if (lsPtr != null) {
                     val dynCenter = Offset(
                         layout.leftStickCenter.x * 0.6f + lsPtr.origin.x * 0.4f,
@@ -559,22 +701,18 @@ fun ErgonomicTouchGamepad(
                         center = lockCenter,
                         style = Stroke(width = (if (sprintLocked) 2.0f else 1.2f) * density)
                     )
-                    val lockPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        textAlign = Paint.Align.CENTER
+                    val lockPaint = canvasCache.labelPaint.apply {
                         textSize = 9.5f * density
-                        typeface = Typeface.DEFAULT_BOLD
                         color = if (sprintLocked) android.graphics.Color.WHITE else android.graphics.Color.argb(190, 238, 244, 252)
                     }
                     val lockBaseline = lockCenter.y - (lockPaint.descent() + lockPaint.ascent()) / 2f
                     drawContext.canvas.nativeCanvas.drawText("L3", lockCenter.x, lockBaseline, lockPaint)
                 }
 
-                val rsPtr = activePointers.values.firstOrNull { it.zone == TouchZoneKind.RIGHT_STICK }
-                drawAnalogStick(layout.rightStickCenter, layout.rightStickRadius, "R", rsPtr, isEditMode && selectedControlId == ControlId.RS, fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density)
+                drawAnalogStick(canvasCache, layout.rightStickCenter, layout.rightStickRadius, "R", rsPtr, isEditMode && selectedControlId == ControlId.RS, fillIdle, fillActive, strokeColor, accentColor, targetAlpha, density)
             }
         }
 
-        // Compact Top-Center Layout Editor Floating Bar
         if (isEditMode) {
             val selectedPlacement = layoutConfig.placement(selectedControlId)
             Surface(
@@ -699,7 +837,33 @@ private fun EditorActionChip(
     }
 }
 
+private fun DrawScope.drawTriggerZone(
+    cache: PadCanvasCache,
+    rect: Rect,
+    label: String,
+    active: Boolean,
+    pressureFrac: Float,
+    fillIdle: Color,
+    fillActive: Color,
+    strokeColor: Color,
+    accentColor: Color,
+    alpha: Float,
+    density: Float
+) {
+    drawPillZone(cache, rect, label, active, fillIdle, fillActive, strokeColor, accentColor, alpha, density, 11.5f)
+    if (pressureFrac > 0.01f) {
+        val barWidth = (rect.width - 10f * density).coerceAtLeast(4f) * pressureFrac.coerceIn(0f, 1f)
+        drawRoundRect(
+            color = ObsidianColors.FocusRing.copy(alpha = alpha * 0.9f),
+            topLeft = Offset(rect.left + 5f * density, rect.bottom - 5f * density),
+            size = Size(barWidth, 2.5f * density),
+            cornerRadius = CornerRadius(1.5f * density, 1.5f * density)
+        )
+    }
+}
+
 private fun DrawScope.drawPillZone(
+    cache: PadCanvasCache,
     rect: Rect,
     label: String,
     active: Boolean,
@@ -726,10 +890,8 @@ private fun DrawScope.drawPillZone(
         style = Stroke(width = (if (active) 2.0f else 1.4f) * density)
     )
     if (label.isNotEmpty()) {
-        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textAlign = Paint.Align.CENTER
+        val textPaint = cache.labelPaint.apply {
             textSize = textSp * density
-            typeface = Typeface.DEFAULT_BOLD
             val a = (alpha.coerceIn(0.35f, 1f) * 255f).toInt()
             color = if (active) {
                 android.graphics.Color.argb(a, 86, 204, 242)
@@ -742,40 +904,48 @@ private fun DrawScope.drawPillZone(
     }
 }
 
-private fun DrawScope.drawDpadArrows(center: Offset, radius: Float, color: Color, density: Float) {
+private fun DrawScope.drawDpadArrows(cache: PadCanvasCache, center: Offset, radius: Float, color: Color) {
     val offset = radius * 0.52f
     val s = radius * 0.22f
-    // Up
-    drawPath(Path().apply {
+    cache.dpadUpPath.apply {
+        reset()
         moveTo(center.x, center.y - offset - s)
         lineTo(center.x + s * 0.8f, center.y - offset + s * 0.4f)
         lineTo(center.x - s * 0.8f, center.y - offset + s * 0.4f)
         close()
-    }, color = color)
-    // Down
-    drawPath(Path().apply {
+    }
+    drawPath(cache.dpadUpPath, color = color)
+
+    cache.dpadDownPath.apply {
+        reset()
         moveTo(center.x, center.y + offset + s)
         lineTo(center.x + s * 0.8f, center.y + offset - s * 0.4f)
         lineTo(center.x - s * 0.8f, center.y + offset - s * 0.4f)
         close()
-    }, color = color)
-    // Left
-    drawPath(Path().apply {
+    }
+    drawPath(cache.dpadDownPath, color = color)
+
+    cache.dpadLeftPath.apply {
+        reset()
         moveTo(center.x - offset - s, center.y)
         lineTo(center.x - offset + s * 0.4f, center.y - s * 0.8f)
         lineTo(center.x - offset + s * 0.4f, center.y + s * 0.8f)
         close()
-    }, color = color)
-    // Right
-    drawPath(Path().apply {
+    }
+    drawPath(cache.dpadLeftPath, color = color)
+
+    cache.dpadRightPath.apply {
+        reset()
         moveTo(center.x + offset + s, center.y)
         lineTo(center.x + offset - s * 0.4f, center.y - s * 0.8f)
         lineTo(center.x + offset - s * 0.4f, center.y + s * 0.8f)
         close()
-    }, color = color)
+    }
+    drawPath(cache.dpadRightPath, color = color)
 }
 
 private fun DrawScope.drawAnalogStick(
+    cache: PadCanvasCache,
     center: Offset,
     radius: Float,
     label: String,
@@ -798,49 +968,58 @@ private fun DrawScope.drawAnalogStick(
     )
 
     val thumbCenter = if (ptr != null) {
-        val dx = ptr.current.x - center.x
-        val dy = ptr.current.y - center.y
-        val dist = hypot(dx, dy)
-        val maxDist = radius * 0.62f
-        if (dist > maxDist && dist > 1e-4f) {
-            Offset(center.x + dx / dist * maxDist, center.y + dy / dist * maxDist)
-        } else {
-            ptr.current
-        }
-    } else center
+        val dynCenter = Offset(center.x * 0.6f + ptr.origin.x * 0.4f, center.y * 0.6f + ptr.origin.y * 0.4f)
+        val dx = ptr.current.x - dynCenter.x
+        val dy = ptr.current.y - dynCenter.y
+        val dist = hypot(dx, dy).coerceAtLeast(1f)
+        val clamped = dist.coerceAtMost(radius * 0.68f)
+        Offset(center.x + (dx / dist) * clamped, center.y + (dy / dist) * clamped)
+    } else {
+        center
+    }
 
+    val thumbRadius = radius * 0.36f
     drawCircle(
-        color = if (active) accentColor.copy(alpha = alpha * 0.85f) else strokeColor.copy(alpha = alpha * 0.55f),
-        radius = radius * 0.38f,
+        color = if (active) ObsidianColors.Primary.copy(alpha = alpha * 0.85f) else ObsidianColors.SurfaceVariant.copy(alpha = alpha * 0.85f),
+        radius = thumbRadius,
         center = thumbCenter
     )
+    drawCircle(
+        color = if (active) accentColor else strokeColor,
+        radius = thumbRadius,
+        center = thumbCenter,
+        style = Stroke(width = 1.6f * density)
+    )
 
-    val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textAlign = Paint.Align.CENTER
-        textSize = 12f * density
-        typeface = Typeface.DEFAULT_BOLD
-        val a = (alpha.coerceIn(0.35f, 1f) * 235f).toInt()
-        color = android.graphics.Color.argb(a, 238, 244, 252)
+    val paint = cache.labelPaint.apply {
+        textSize = 11f * density
+        color = android.graphics.Color.argb((alpha * 210).toInt(), 238, 244, 252)
     }
-    val baseline = thumbCenter.y - (textPaint.descent() + textPaint.ascent()) / 2f
-    drawContext.canvas.nativeCanvas.drawText(label, thumbCenter.x, baseline, textPaint)
+    val baseline = thumbCenter.y - (paint.descent() + paint.ascent()) / 2f
+    drawContext.canvas.nativeCanvas.drawText(label, thumbCenter.x, baseline, paint)
 }
 
-private fun DrawScope.drawTriangleSymbol(center: Offset, size: Float, color: Color, density: Float) {
-    val path = Path().apply {
+private fun DrawScope.drawTriangleSymbol(path: Path, center: Offset, size: Float, color: Color, density: Float) {
+    path.apply {
+        reset()
         moveTo(center.x, center.y - size * 0.72f)
-        lineTo(center.x + size * 0.72f, center.y + size * 0.58f)
-        lineTo(center.x - size * 0.72f, center.y + size * 0.58f)
+        lineTo(center.x + size * 0.72f, center.y + size * 0.56f)
+        lineTo(center.x - size * 0.72f, center.y + size * 0.56f)
         close()
     }
     drawPath(path, color = color, style = Stroke(width = 2.0f * density, join = StrokeJoin.Round))
 }
 
-private fun DrawScope.drawCrossSymbol(center: Offset, r: Float, color: Color, density: Float) {
-    drawLine(color, Offset(center.x - r, center.y - r), Offset(center.x + r, center.y + r), strokeWidth = 2.0f * density, cap = StrokeCap.Round)
-    drawLine(color, Offset(center.x + r, center.y - r), Offset(center.x - r, center.y + r), strokeWidth = 2.0f * density, cap = StrokeCap.Round)
+private fun DrawScope.drawCrossSymbol(center: Offset, size: Float, color: Color, density: Float) {
+    drawLine(color, Offset(center.x - size, center.y - size), Offset(center.x + size, center.y + size), strokeWidth = 2.0f * density, cap = StrokeCap.Round)
+    drawLine(color, Offset(center.x + size, center.y - size), Offset(center.x - size, center.y + size), strokeWidth = 2.0f * density, cap = StrokeCap.Round)
 }
 
-private fun DrawScope.drawSquareSymbol(center: Offset, r: Float, color: Color, density: Float) {
-    drawRect(color = color, topLeft = Offset(center.x - r, center.y - r), size = Size(r * 2f, r * 2f), style = Stroke(width = 2.0f * density))
+private fun DrawScope.drawSquareSymbol(center: Offset, size: Float, color: Color, density: Float) {
+    drawRect(
+        color = color,
+        topLeft = Offset(center.x - size, center.y - size),
+        size = Size(size * 2f, size * 2f),
+        style = Stroke(width = 2.0f * density)
+    )
 }

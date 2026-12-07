@@ -3,6 +3,7 @@
 package com.metallic.chiaki.controller
 
 import android.view.InputDevice
+import android.view.MotionEvent
 
 enum class ControllerFamily {
 	DUALSENSE,
@@ -14,6 +15,12 @@ enum class ControllerFamily {
 	NINTENDO,
 	THIRD_PARTY,
 	GENERIC
+}
+
+enum class ControllerTransport {
+	NONE,
+	USB_HID,
+	BLUETOOTH_OR_SYSTEM
 }
 
 data class ControllerProfile(
@@ -28,6 +35,61 @@ data class ControllerProfile(
 	val supportsDualMotorRumble: Boolean = true,
 	val swapFaceButtonsByDefault: Boolean = false
 )
+
+data class ControllerConnectionSnapshot(
+	val connected: Boolean,
+	val controllerName: String?,
+	val family: ControllerFamily?,
+	val transport: ControllerTransport,
+	val hapticsMode: String,
+	val triggerMode: String,
+	val hasTouchpad: Boolean,
+	val hasGamepadImu: Boolean,
+	val connectedCount: Int
+) {
+	fun toDiagnosticsMap(): Map<String, Any?> = linkedMapOf(
+		"connected" to connected,
+		"controllerName" to controllerName,
+		"family" to family?.name,
+		"transport" to transport.name,
+		"hapticsMode" to hapticsMode,
+		"triggerMode" to triggerMode,
+		"hasTouchpad" to hasTouchpad,
+		"hasGamepadImu" to hasGamepadImu,
+		"connectedCount" to connectedCount
+	)
+
+	fun formatShortStatus(): String? {
+		if (!connected) return null
+		val baseName = controllerName?.takeIf { it.isNotBlank() } ?: "Gamepad"
+		val transportLabel = when (transport) {
+			ControllerTransport.USB_HID -> "USB HID"
+			ControllerTransport.BLUETOOTH_OR_SYSTEM -> "BT"
+			ControllerTransport.NONE -> ""
+		}
+		val extraCount = if (connectedCount > 1) " (+${connectedCount - 1})" else ""
+		return if (transportLabel.isNotEmpty()) {
+			"$baseName · $transportLabel$extraCount"
+		} else {
+			"$baseName$extraCount"
+		}
+	}
+
+	companion object {
+		fun disconnected(hapticsMode: String = "phone_lra"): ControllerConnectionSnapshot =
+			ControllerConnectionSnapshot(
+				connected = false,
+				controllerName = null,
+				family = null,
+				transport = ControllerTransport.NONE,
+				hapticsMode = hapticsMode,
+				triggerMode = "none",
+				hasTouchpad = false,
+				hasGamepadImu = false,
+				connectedCount = 0
+			)
+	}
+}
 
 object ControllerMappingTable {
 	const val VENDOR_SONY = 0x054c
@@ -149,6 +211,24 @@ object ControllerMappingTable {
 		),
 		ControllerProfile(
 			vendorId = 0x045e,
+			productId = 0x02d1,
+			name = "Microsoft Xbox One Controller (USB)",
+			family = ControllerFamily.XBOX
+		),
+		ControllerProfile(
+			vendorId = 0x045e,
+			productId = 0x02dd,
+			name = "Microsoft Xbox One Controller (2015)",
+			family = ControllerFamily.XBOX
+		),
+		ControllerProfile(
+			vendorId = 0x045e,
+			productId = 0x02e0,
+			name = "Microsoft Xbox One S Controller (BT Legacy)",
+			family = ControllerFamily.XBOX
+		),
+		ControllerProfile(
+			vendorId = 0x045e,
 			productId = 0x02ea,
 			name = "Microsoft Xbox One S Controller (USB)",
 			family = ControllerFamily.XBOX
@@ -157,6 +237,18 @@ object ControllerMappingTable {
 			vendorId = 0x045e,
 			productId = 0x02fd,
 			name = "Microsoft Xbox One S Controller (BT)",
+			family = ControllerFamily.XBOX
+		),
+		ControllerProfile(
+			vendorId = 0x045e,
+			productId = 0x0b00,
+			name = "Microsoft Xbox Elite Series 2 (USB)",
+			family = ControllerFamily.XBOX
+		),
+		ControllerProfile(
+			vendorId = 0x045e,
+			productId = 0x0b05,
+			name = "Microsoft Xbox Elite Series 2 (BT)",
 			family = ControllerFamily.XBOX
 		),
 		ControllerProfile(
@@ -171,7 +263,29 @@ object ControllerMappingTable {
 			name = "Microsoft Xbox Series X|S Controller (BT)",
 			family = ControllerFamily.XBOX
 		),
+		ControllerProfile(
+			vendorId = 0x045e,
+			productId = 0x0b22,
+			name = "Microsoft Xbox Elite Series 2 (BLE)",
+			family = ControllerFamily.XBOX
+		),
 		// Nintendo
+		ControllerProfile(
+			vendorId = 0x057e,
+			productId = 0x2006,
+			name = "Nintendo Switch Joy-Con (L)",
+			family = ControllerFamily.NINTENDO,
+			supportsMotion = true,
+			swapFaceButtonsByDefault = true
+		),
+		ControllerProfile(
+			vendorId = 0x057e,
+			productId = 0x2007,
+			name = "Nintendo Switch Joy-Con (R)",
+			family = ControllerFamily.NINTENDO,
+			supportsMotion = true,
+			swapFaceButtonsByDefault = true
+		),
 		ControllerProfile(
 			vendorId = 0x057e,
 			productId = 0x2009,
@@ -180,7 +294,22 @@ object ControllerMappingTable {
 			supportsMotion = true,
 			swapFaceButtonsByDefault = true
 		),
+		ControllerProfile(
+			vendorId = 0x057e,
+			productId = 0x200e,
+			name = "Nintendo Switch Joy-Con (Combined)",
+			family = ControllerFamily.NINTENDO,
+			supportsMotion = true,
+			swapFaceButtonsByDefault = true
+		),
 		// Common Third-Party Android / Mobile Controllers
+		ControllerProfile(
+			vendorId = 0x2dc8,
+			productId = 0x6001,
+			name = "8BitDo SN30 Pro",
+			family = ControllerFamily.THIRD_PARTY,
+			supportsMotion = true
+		),
 		ControllerProfile(
 			vendorId = 0x2dc8,
 			productId = 0x6003,
@@ -192,6 +321,12 @@ object ControllerMappingTable {
 			vendorId = 0x2dc8,
 			productId = 0x6106,
 			name = "8BitDo Ultimate",
+			family = ControllerFamily.THIRD_PARTY
+		),
+		ControllerProfile(
+			vendorId = 0x2dc8,
+			productId = 0x310a,
+			name = "8BitDo Ultimate 2C",
 			family = ControllerFamily.THIRD_PARTY
 		),
 		ControllerProfile(
@@ -223,11 +358,48 @@ object ControllerMappingTable {
 			supportsDualMotorRumble = false
 		),
 		ControllerProfile(
+			vendorId = 0x1532,
+			productId = 0x0710,
+			name = "Razer Kishi Ultra",
+			family = ControllerFamily.THIRD_PARTY,
+			supportsDualMotorRumble = true
+		),
+		ControllerProfile(
+			vendorId = 0x3537,
+			productId = 0x1001,
+			name = "GameSir X2",
+			family = ControllerFamily.THIRD_PARTY,
+			supportsDualMotorRumble = false
+		),
+		ControllerProfile(
+			vendorId = 0x3537,
+			productId = 0x1002,
+			name = "GameSir X2 Pro",
+			family = ControllerFamily.THIRD_PARTY,
+			supportsDualMotorRumble = false
+		),
+		ControllerProfile(
 			vendorId = 0x3537,
 			productId = 0x1004,
 			name = "GameSir G8 Galileo",
 			family = ControllerFamily.THIRD_PARTY,
 			supportsDualMotorRumble = false
+		),
+		ControllerProfile(
+			vendorId = 0x3537,
+			productId = 0x1005,
+			name = "GameSir G8 Plus",
+			family = ControllerFamily.THIRD_PARTY,
+			supportsMotion = true,
+			supportsDualMotorRumble = true
+		),
+		ControllerProfile(
+			vendorId = 0x3537,
+			productId = 0x1010,
+			name = "GameSir G8 Plus (Switch/HID)",
+			family = ControllerFamily.THIRD_PARTY,
+			supportsMotion = true,
+			supportsDualMotorRumble = true
 		),
 		ControllerProfile(
 			vendorId = 0x046d,
@@ -250,21 +422,176 @@ object ControllerMappingTable {
 	fun lookup(vendorId: Int, productId: Int): ControllerProfile? =
 		profiles[keyOf(vendorId, productId)]
 
-	fun resolve(vendorId: Int, productId: Int, fallbackName: String = "Generic Controller"): ControllerProfile =
-		lookup(vendorId, productId) ?: ControllerProfile(
+	fun resolve(vendorId: Int, productId: Int, fallbackName: String = "Generic Controller"): ControllerProfile {
+		lookup(vendorId, productId)?.let { return it }
+		if (vendorId == 0 && productId == 0) {
+			inferFromName(vendorId, productId, fallbackName)?.let { return it }
+		}
+		return ControllerProfile(
 			vendorId = vendorId,
 			productId = productId,
 			name = fallbackName,
 			family = ControllerFamily.GENERIC
 		)
+	}
+
+	private fun inferFromName(vendorId: Int, productId: Int, rawName: String): ControllerProfile? {
+		val lower = rawName.lowercase()
+		return when {
+			lower.contains("dualsense edge") -> ControllerProfile(
+				vendorId = vendorId,
+				productId = productId,
+				name = rawName,
+				family = ControllerFamily.DUALSENSE_EDGE,
+				supportsAdaptiveTriggers = true,
+				supportsDualSenseHid = true,
+				supportsTouchpad = true,
+				supportsMotion = true,
+				supportsDualMotorRumble = true
+			)
+			lower.contains("dualsense") -> ControllerProfile(
+				vendorId = vendorId,
+				productId = productId,
+				name = rawName,
+				family = ControllerFamily.DUALSENSE,
+				supportsAdaptiveTriggers = true,
+				supportsDualSenseHid = true,
+				supportsTouchpad = true,
+				supportsMotion = true,
+				supportsDualMotorRumble = true
+			)
+			lower.contains("dualshock 4") || lower.contains("wireless controller") -> ControllerProfile(
+				vendorId = vendorId,
+				productId = productId,
+				name = rawName,
+				family = ControllerFamily.DUALSHOCK_4,
+				supportsTouchpad = true,
+				supportsMotion = true,
+				supportsDualMotorRumble = true
+			)
+			lower.contains("xbox") -> ControllerProfile(
+				vendorId = vendorId,
+				productId = productId,
+				name = rawName,
+				family = ControllerFamily.XBOX,
+				supportsDualMotorRumble = true
+			)
+			lower.contains("pro controller") || lower.contains("joy-con") -> ControllerProfile(
+				vendorId = vendorId,
+				productId = productId,
+				name = rawName,
+				family = ControllerFamily.NINTENDO,
+				supportsMotion = true,
+				supportsDualMotorRumble = true,
+				swapFaceButtonsByDefault = true
+			)
+			else -> null
+		}
+	}
 
 	fun resolve(device: InputDevice): ControllerProfile =
 		resolve(device.vendorId, device.productId, device.name ?: "Generic Controller")
 
-	fun isDualSense(vendorId: Int, productId: Int): Boolean {
-		val family = lookup(vendorId, productId)?.family
+	fun isDualSense(vendorId: Int, productId: Int, deviceName: String? = null): Boolean {
+		val family = resolve(vendorId, productId, deviceName ?: "").family
 		return family == ControllerFamily.DUALSENSE || family == ControllerFamily.DUALSENSE_EDGE
 	}
 
 	fun allProfiles(): Collection<ControllerProfile> = profiles.values
+}
+
+object GamepadDeviceClassifier {
+	fun isPhysicalGamepad(
+		isVirtual: Boolean,
+		sources: Int,
+		hasJoystickAxes: Boolean,
+		deviceName: String?
+	): Boolean {
+		if (isVirtual) return false
+		val hasGamepad = (sources and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+		if (hasGamepad) return true
+		val hasJoystick = (sources and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+		if (!hasJoystick || !hasJoystickAxes) return false
+		val lower = deviceName?.lowercase().orEmpty()
+		if (lower.contains("touchpad") ||
+			lower.contains("trackpad") ||
+			lower.contains("accelerometer") ||
+			lower.contains("gyro") ||
+			lower.contains("motion sensor") ||
+			lower.contains("imu")
+		) {
+			return false
+		}
+		return true
+	}
+
+	fun isPhysicalGamepad(device: InputDevice?): Boolean {
+		if (device == null) return false
+		val hasAxes = device.getMotionRange(MotionEvent.AXIS_X) != null ||
+			device.getMotionRange(MotionEvent.AXIS_Y) != null
+		return isPhysicalGamepad(
+			isVirtual = device.isVirtual,
+			sources = device.sources,
+			hasJoystickAxes = hasAxes,
+			deviceName = device.name
+		)
+	}
+}
+
+object ControllerConnectionResolver {
+	fun resolve(
+		usbConnected: Boolean,
+		usbProfile: ControllerProfile?,
+		systemGamepads: List<ControllerProfile>,
+		hasTouchpadDevice: Boolean,
+		hasGamepadImu: Boolean,
+		hapticsMode: String,
+		triggerMode: String
+	): ControllerConnectionSnapshot {
+		if (usbConnected) {
+			val primary = usbProfile ?: ControllerProfile(
+				vendorId = ControllerMappingTable.VENDOR_SONY,
+				productId = ControllerMappingTable.PID_DUALSENSE,
+				name = "Sony DualSense",
+				family = ControllerFamily.DUALSENSE,
+				supportsAdaptiveTriggers = true,
+				supportsDualSenseHid = true,
+				supportsTouchpad = true,
+				supportsMotion = true,
+				supportsDualMotorRumble = true
+			)
+			return ControllerConnectionSnapshot(
+				connected = true,
+				controllerName = primary.name,
+				family = primary.family,
+				transport = ControllerTransport.USB_HID,
+				hapticsMode = hapticsMode,
+				triggerMode = triggerMode,
+				hasTouchpad = true,
+				hasGamepadImu = hasGamepadImu,
+				connectedCount = maxOf(1, systemGamepads.size)
+			)
+		}
+		if (systemGamepads.isNotEmpty()) {
+			val primary = systemGamepads.firstOrNull {
+				it.family == ControllerFamily.DUALSENSE || it.family == ControllerFamily.DUALSENSE_EDGE
+			} ?: systemGamepads.firstOrNull {
+				it.family == ControllerFamily.DUALSHOCK_4
+			} ?: systemGamepads.firstOrNull {
+				it.family != ControllerFamily.GENERIC
+			} ?: systemGamepads.first()
+			return ControllerConnectionSnapshot(
+				connected = true,
+				controllerName = primary.name,
+				family = primary.family,
+				transport = ControllerTransport.BLUETOOTH_OR_SYSTEM,
+				hapticsMode = hapticsMode,
+				triggerMode = triggerMode,
+				hasTouchpad = hasTouchpadDevice || primary.supportsTouchpad,
+				hasGamepadImu = hasGamepadImu,
+				connectedCount = systemGamepads.size
+			)
+		}
+		return ControllerConnectionSnapshot.disconnected(hapticsMode = hapticsMode)
+	}
 }
