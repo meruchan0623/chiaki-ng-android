@@ -115,6 +115,50 @@ class PsnRemoteAndControlTest
 	}
 
 	@Test
+	fun psnOAuthBuildLoginUrlPercentEncodesParametersWithoutRawSpacesOrTrailingAmpersand()
+	{
+		val defaultUrl = PsnOAuthClient.LOGIN_URL
+		assertEquals(defaultUrl, PsnOAuthClient.buildLoginUrl())
+		assertTrue(defaultUrl.startsWith("https://auth.api.sonyentertainmentnetwork.com/2.0/oauth/authorize?"))
+		assertFalse(defaultUrl.contains(" "))
+		assertFalse(defaultUrl.endsWith("&"))
+		assertTrue(defaultUrl.contains("service_entity=urn%3Aservice-entity%3Apsn"))
+		assertTrue(defaultUrl.contains("redirect_uri=https%3A%2F%2Fremoteplay.dl.playstation.net%2Fremoteplay%2Fredirect"))
+		assertTrue(
+			defaultUrl.contains(
+				"scope=psn%3Aclientapp%20referenceDataService%3AcountryConfig.read%20pushNotification%3AwebSocket.desktop.connect%20sessionManager%3AremotePlaySession.system.update"
+			)
+		)
+		assertTrue(defaultUrl.contains("request_locale=en_US"))
+		assertTrue(defaultUrl.contains("PlatformPrivacyWs1=minimal"))
+
+		val localizedUrl = PsnOAuthClient.buildLoginUrl("zh_CN")
+		assertFalse(localizedUrl.contains(" "))
+		assertFalse(localizedUrl.endsWith("&"))
+		assertTrue(localizedUrl.contains("request_locale=zh_CN"))
+	}
+
+	@Test
+	fun psnOAuthExtractAuthorizationCodeHandlesWhitespaceEncodedValuesAndFragments()
+	{
+		val pastedWithWhitespace = "  \nhttps://remoteplay.dl.playstation.net/remoteplay/redirect?code=v3.Trimmed123&cid=abc\r\n  "
+		assertEquals("v3.Trimmed123", PsnOAuthClient.extractAuthorizationCode(pastedWithWhitespace))
+
+		val encodedCode = "https://remoteplay.dl.playstation.net/remoteplay/redirect?state=1&code=abc%2B123%2Fxyz%3D"
+		assertEquals("abc+123/xyz=", PsnOAuthClient.extractAuthorizationCode(encodedCode))
+
+		val withFragment = "https://remoteplay.dl.playstation.net/remoteplay/redirect?code=fragCode99&cid=1#done"
+		assertEquals("fragCode99", PsnOAuthClient.extractAuthorizationCode(withFragment))
+
+		val codeOnlyInFragment = "https://remoteplay.dl.playstation.net/remoteplay/redirect?cid=1#code=ignored"
+		assertNull(PsnOAuthClient.extractAuthorizationCode(codeOnlyInFragment))
+
+		assertNull(PsnOAuthClient.extractAuthorizationCode("https://remoteplay.dl.playstation.net/remoteplay/redirect"))
+		assertNull(PsnOAuthClient.extractAuthorizationCode("https://remoteplay.dl.playstation.net/remoteplay/redirect?code="))
+		assertNull(PsnOAuthClient.extractAuthorizationCode("   "))
+	}
+
+	@Test
 	fun psnOAuthExchangesCodeRefreshesTokenAndFetchesAccountId()
 	{
 		val requests = mutableListOf<String>()

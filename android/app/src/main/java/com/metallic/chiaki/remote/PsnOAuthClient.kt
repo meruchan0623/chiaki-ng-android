@@ -117,14 +117,32 @@ class PsnOAuthClient(
 		const val TOKEN_URL = "https://auth.api.sonyentertainmentnetwork.com/2.0/oauth/token"
 		const val SCOPE = "psn:clientapp referenceDataService:countryConfig.read pushNotification:webSocket.desktop.connect sessionManager:remotePlaySession.system.update"
 
-		val LOGIN_URL: String =
-			"https://auth.api.sonyentertainmentnetwork.com/2.0/oauth/authorize" +
-				"?service_entity=urn:service-entity:psn" +
-				"&response_type=code" +
-				"&client_id=$CLIENT_ID" +
-				"&redirect_uri=$REDIRECT_URI" +
-				"&scope=$SCOPE" +
-				"&request_locale=en_US&ui=pr&service_logo=ps&layout_type=popup&smcid=remoteplay&prompt=always&PlatformPrivacyWs1=minimal&"
+		private fun encodeQueryComponent(value: String): String =
+			URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+
+		fun buildLoginUrl(requestLocale: String = "en_US"): String
+		{
+			val params = listOf(
+				"service_entity" to "urn:service-entity:psn",
+				"response_type" to "code",
+				"client_id" to CLIENT_ID,
+				"redirect_uri" to REDIRECT_URI,
+				"scope" to SCOPE,
+				"request_locale" to requestLocale,
+				"ui" to "pr",
+				"service_logo" to "ps",
+				"layout_type" to "popup",
+				"smcid" to "remoteplay",
+				"prompt" to "always",
+				"PlatformPrivacyWs1" to "minimal"
+			)
+			val query = params.joinToString("&") { (key, value) ->
+				"${encodeQueryComponent(key)}=${encodeQueryComponent(value)}"
+			}
+			return "https://auth.api.sonyentertainmentnetwork.com/2.0/oauth/authorize?$query"
+		}
+
+		val LOGIN_URL: String = buildLoginUrl()
 
 		fun buildBasicAuthHeader(clientId: String = CLIENT_ID, clientSecret: String = CLIENT_SECRET): String
 		{
@@ -134,10 +152,11 @@ class PsnOAuthClient(
 
 		fun extractAuthorizationCode(redirectUrl: String): String?
 		{
-			val queryIndex = redirectUrl.indexOf('?')
+			val trimmed = redirectUrl.trim()
+			val queryIndex = trimmed.indexOf('?')
 			if(queryIndex < 0) return null
-			val fragmentIndex = redirectUrl.indexOf('#', queryIndex)
-			val query = if(fragmentIndex >= 0) redirectUrl.substring(queryIndex + 1, fragmentIndex) else redirectUrl.substring(queryIndex + 1)
+			val fragmentIndex = trimmed.indexOf('#', queryIndex)
+			val query = if(fragmentIndex >= 0) trimmed.substring(queryIndex + 1, fragmentIndex) else trimmed.substring(queryIndex + 1)
 			for(pair in query.split('&'))
 			{
 				val eq = pair.indexOf('=')
