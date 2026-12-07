@@ -21,7 +21,12 @@
 #-renamesourcefileattribute SourceFile
 
 -dontobfuscate
+-keepattributes RuntimeVisibleAnnotations,Signature,InnerClasses,EnclosingMethod
 -keep class com.metallic.chiaki.** { *; }
+-keepclassmembers class * implements android.os.Parcelable {
+    public static final ** CREATOR;
+}
+-keepclassmembers class * extends androidx.room.RoomDatabase { *; }
 
 
 ##########################################

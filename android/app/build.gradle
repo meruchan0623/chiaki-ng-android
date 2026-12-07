@@ -20,6 +20,42 @@ def chiakiVersionPatch = grepVersionComponent(rootCMakeListsContent, "CHIAKI_VER
 def chiakiVersion = "$chiakiVersionMajor.$chiakiVersionMinor.$chiakiVersionPatch"
 println("Determined Chiaki Version: $chiakiVersion")
 
+def resolvePythonExecutable = {
+    def candidates = [
+        System.getenv("CHIAKI_PYTHON"),
+        file("../../.venv/bin/python3").absolutePath,
+        file("../.venv/bin/python3").absolutePath,
+        "/Library/Frameworks/Python.framework/Versions/3.13/bin/python3",
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+        "/usr/bin/python3"
+    ].findAll { it != null && file(it).exists() }
+    def withProtobuf = candidates.find { py ->
+        try {
+            def p = [py, "-c", "import google.protobuf"].execute()
+            p.waitFor()
+            p.exitValue() == 0
+        } catch (Exception ignored) {
+            false
+        }
+    }
+    return withProtobuf ?: (candidates.isEmpty() ? "python3" : candidates[0])
+}
+
+def resolveProtocExecutable = {
+    def candidates = [
+        System.getenv("CHIAKI_PROTOC"),
+        "/opt/homebrew/bin/protoc",
+        "/usr/local/bin/protoc",
+        "/usr/bin/protoc"
+    ].findAll { it != null && file(it).exists() }
+    return candidates.isEmpty() ? "protoc" : candidates[0]
+}
+
+def detectedPython = resolvePythonExecutable()
+def detectedProtoc = resolveProtocExecutable()
+println("Determined Chiaki Python: $detectedPython, Protoc: $detectedProtoc")
+
 android {
     namespace "com.metallic.chiaki"
     compileSdk 35
@@ -43,14 +79,15 @@ android {
                         "-DCHIAKI_ENABLE_ANDROID=ON",
                         "-DCHIAKI_ENABLE_FFMPEG_DECODER=OFF",
                         "-DCHIAKI_ENABLE_PI_DECODER=OFF",
-                        "-DCHIAKI_LIB_ENABLE_OPUS=OFF",
+                        "-DCHIAKI_LIB_ENABLE_OPUS=ON",
+                        "-DCHIAKI_LIB_OPUS_EXTERNAL_PROJECT=ON",
                         "-DCHIAKI_LIB_OPENSSL_EXTERNAL_PROJECT=ON",
                         "-DCHIAKI_LIB_JSONC_EXTERNAL_PROJECT=ON",
                         "-DCHIAKI_LIB_MINIUPNPC_EXTERNAL_PROJECT=ON",
                         "-DCHIAKI_ENABLE_STEAM_SHORTCUT=OFF",
                         "-DCHIAKI_ENABLE_STEAMDECK_NATIVE=OFF",
-                        "-DPYTHON_EXECUTABLE=${file("../.venv/bin/python3").absolutePath}",
-                        "-DPROTOC=/opt/homebrew/bin/protoc",
+                        "-DPYTHON_EXECUTABLE=${detectedPython}",
+                        "-DPROTOC=${detectedProtoc}",
                         "-DANDROID_STL=c++_shared",
                         "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
                         "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
@@ -59,6 +96,7 @@ android {
     }
 
     buildFeatures {
+        buildConfig true
         viewBinding true
         compose true
         prefab true
@@ -86,6 +124,10 @@ android {
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix ".debug"
+            versionNameSuffix "-opt"
+        }
         release {
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'

@@ -25,6 +25,7 @@ typedef struct android_chiaki_audio_decoder_t
 	AndroidChiakiAudioDecoderSettingsCallback settings_cb;
 	AndroidChiakiAudioDecoderFrameCallback frame_cb;
 	void *cb_user;
+	bool shutdown_output;
 } AndroidChiakiAudioDecoder;
 
 ChiakiErrorCode android_chiaki_audio_decoder_init(AndroidChiakiAudioDecoder *decoder, ChiakiLog *log);

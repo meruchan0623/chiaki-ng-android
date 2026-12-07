@@ -7,15 +7,24 @@
 #include <chiaki/common.h>
 #include <chiaki/log.h>
 #include <chiaki/session.h>
+#include <chiaki/feedbacksender.h>
 #include <chiaki/discoveryservice.h>
 #include <chiaki/regist.h>
 #include <chiaki/audiosender.h>
 #include <chiaki/orientation.h>
 #include <chiaki/packetstats.h>
 #include <chiaki/remote/holepunch.h>
+#include <chiaki/runtime_tuning.h>
+#include <chiaki/time.h>
+#include <chiaki/config.h>
+#if CHIAKI_LIB_ENABLE_OPUS
+#include <chiaki/opusdecoder.h>
+#endif
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include <linux/in.h>
 #include <linux/in6.h>
 #include <arpa/inet.h>
@@ -23,34 +32,63 @@
 #include "video-decoder.h"
 #include "audio-decoder.h"
 #include "audio-output.h"
+#include "thread-tuning.h"
 #include "log.h"
 #include "chiaki-jni.h"
 
-static char *strdup_jni(const char *str)
+static ChiakiLog global_log;
+JavaVM *global_vm;
+
+static pthread_key_t g_jni_env_key;
+static pthread_once_t g_jni_key_once = PTHREAD_ONCE_INIT;
+static jclass g_string_class = NULL;
+static jmethodID g_string_ctor_bytes_charset = NULL;
+static jstring g_utf8_charset = NULL;
+
+static void jni_thread_detach_destructor(void *val)
+{
+	if(val && global_vm)
+		(*global_vm)->DetachCurrentThread(global_vm);
+}
+
+static void jni_key_init(void)
+{
+	pthread_key_create(&g_jni_env_key, jni_thread_detach_destructor);
+}
+
+static void android_chiaki_thread_affinity_cb(ChiakiThreadName name, void *user)
+{
+	(void)user;
+	if(name == CHIAKI_THREAD_NAME_TAKION)
+		android_chiaki_tune_current_thread("chiaki-takion", -8, true);
+	else if(name == CHIAKI_THREAD_NAME_FEEDBACK)
+		android_chiaki_tune_current_thread("chiaki-feedback", -8, true);
+	else
+		android_chiaki_tune_current_thread("chiaki-worker", -4, false);
+}
+
+jobject jnistr_from_utf8(JNIEnv *env, const char *str)
 {
 	if(!str)
 		return NULL;
-	char *r = strdup(str);
-	if(!r)
-		return NULL;
-	for(char *c=r; *c; c++)
+	size_t len = strlen(str);
+	if(g_string_class && g_string_ctor_bytes_charset && g_utf8_charset)
 	{
-		if(*c & (1 << 7))
-			*c = '?';
+		jbyteArray arr = E->NewByteArray(env, (jsize)len);
+		if(!arr)
+			return NULL;
+		if(len > 0)
+			E->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte *)str);
+		jstring s = (jstring)E->NewObject(env, g_string_class, g_string_ctor_bytes_charset, arr, g_utf8_charset);
+		E->DeleteLocalRef(env, arr);
+		return s;
 	}
-	return r;
+	return E->NewStringUTF(env, str);
 }
 
 jobject jnistr_from_ascii(JNIEnv *env, const char *str)
 {
-	if(!str)
-		return NULL;
-	char *s = strdup_jni(str);
-	if(!s)
-		return NULL;
-	jobject r = E->NewStringUTF(env, s);
-	free(s);
-	return r;
+	return jnistr_from_utf8(env, str);
 }
 
 static jbyteArray jnibytearray_create(JNIEnv *env, const uint8_t *buf, size_t buf_size)
@@ -77,12 +115,31 @@ static jobject get_kotlin_global_object(JNIEnv *env, const char *id)
 	return r;
 }
 
-static ChiakiLog global_log;
-JavaVM *global_vm;
-
 JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved)
 {
+	(void)reserved;
 	global_vm = vm;
+	pthread_once(&g_jni_key_once, jni_key_init);
+
+	JNIEnv *env = NULL;
+	if((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION) == JNI_OK && env)
+	{
+		jclass str_cls = E->FindClass(env, "java/lang/String");
+		if(str_cls)
+		{
+			g_string_class = E->NewGlobalRef(env, str_cls);
+			g_string_ctor_bytes_charset = E->GetMethodID(env, g_string_class, "<init>", "([BLjava/lang/String;)V");
+			E->DeleteLocalRef(env, str_cls);
+		}
+		jstring utf8 = E->NewStringUTF(env, "UTF-8");
+		if(utf8)
+		{
+			g_utf8_charset = E->NewGlobalRef(env, utf8);
+			E->DeleteLocalRef(env, utf8);
+		}
+	}
+
+	chiaki_thread_set_affinity_cb(android_chiaki_thread_affinity_cb, NULL);
 
 	android_chiaki_file_log_init(&global_log, CHIAKI_LOG_ALL & ~CHIAKI_LOG_VERBOSE, NULL);
 	CHIAKI_LOGI(&global_log, "Loading Chiaki Library");
@@ -93,13 +150,17 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved)
 
 JNIEnv *attach_thread_jni()
 {
-	JNIEnv *env;
+	pthread_once(&g_jni_key_once, jni_key_init);
+	JNIEnv *env = NULL;
 	int r = (*global_vm)->GetEnv(global_vm, (void **)&env, JNI_VERSION);
 	if(r == JNI_OK)
 		return env;
 
 	if((*global_vm)->AttachCurrentThread(global_vm, &env, NULL) == 0)
+	{
+		pthread_setspecific(g_jni_env_key, env);
 		return env;
+	}
 
 	CHIAKI_LOGE(&global_log, "Failed to get JNIEnv from JavaVM or attach");
 	return NULL;
@@ -177,9 +238,32 @@ typedef struct android_chiaki_session_t
 	jfieldID java_controller_touch_id;
 
 	AndroidChiakiVideoDecoder video_decoder;
+	bool use_libopus;
+#if CHIAKI_LIB_ENABLE_OPUS
+	ChiakiOpusDecoder opus_decoder;
+	uint32_t opus_channels;
+#endif
 	AndroidChiakiAudioDecoder audio_decoder;
 	void *audio_output;
 } AndroidChiakiSession;
+
+#if CHIAKI_LIB_ENABLE_OPUS
+static void opus_settings_adapter_cb(uint32_t channels, uint32_t rate, void *user)
+{
+	AndroidChiakiSession *session = user;
+	if(!session) return;
+	session->opus_channels = channels > 0 ? channels : 2;
+	android_chiaki_audio_output_settings(channels, rate, session->audio_output);
+}
+
+static void opus_frame_adapter_cb(int16_t *buf, size_t samples_per_channel, void *user)
+{
+	AndroidChiakiSession *session = user;
+	if(!session) return;
+	uint32_t ch = session->opus_channels > 0 ? session->opus_channels : 2;
+	android_chiaki_audio_output_frame(buf, samples_per_channel * (size_t)ch, session->audio_output);
+}
+#endif
 
 static void android_chiaki_event_cb(ChiakiEvent *event, void *user)
 {
@@ -187,6 +271,9 @@ static void android_chiaki_event_cb(ChiakiEvent *event, void *user)
 
 	JNIEnv *env = attach_thread_jni();
 	if(!env)
+		return;
+
+	if(E->PushLocalFrame(env, 32) < 0)
 		return;
 
 	switch(event->type)
@@ -202,15 +289,11 @@ static void android_chiaki_event_cb(ChiakiEvent *event, void *user)
 			break;
 		case CHIAKI_EVENT_QUIT:
 		{
-			char *reason_str = strdup_jni(event->quit.reason_str);
-			jstring reason_str_java = reason_str ? E->NewStringUTF(env, reason_str) : NULL;
+			jstring reason_str_java = event->quit.reason_str ? (jstring)jnistr_from_utf8(env, event->quit.reason_str) : NULL;
 			E->CallVoidMethod(env, session->java_session,
 							  session->java_session_event_quit_meth,
 							  (jint)event->quit.reason,
 							  reason_str_java);
-			if(reason_str_java)
-				E->DeleteLocalRef(env, reason_str_java);
-			free(reason_str);
 			break;
 		}
 		case CHIAKI_EVENT_RUMBLE:
@@ -301,7 +384,7 @@ static void android_chiaki_event_cb(ChiakiEvent *event, void *user)
 			break;
 	}
 
-	(*global_vm)->DetachCurrentThread(global_vm);
+	E->PopLocalFrame(env, NULL);
 }
 
 static void android_chiaki_cant_display_cb(void *user, bool cant_display)
@@ -311,7 +394,6 @@ static void android_chiaki_cant_display_cb(void *user, bool cant_display)
 	if(!env)
 		return;
 	E->CallVoidMethod(env, session->java_session, session->java_session_event_cant_display_meth, (jboolean)cant_display);
-	(*global_vm)->DetachCurrentThread(global_vm);
 }
 
 static void android_chiaki_haptics_header_cb(ChiakiAudioHeader *header, void *user)
@@ -322,19 +404,22 @@ static void android_chiaki_haptics_header_cb(ChiakiAudioHeader *header, void *us
 		return;
 	E->CallVoidMethod(env, session->java_session, session->java_session_event_haptics_header_meth,
 					  (jint)header->channels, (jint)header->bits, (jint)header->rate, (jint)header->frame_size);
-	(*global_vm)->DetachCurrentThread(global_vm);
 }
 
 static void android_chiaki_haptics_frame_cb(uint8_t *buf, size_t buf_size, void *user)
 {
 	AndroidChiakiSession *session = user;
+	if(!session || !buf || buf_size == 0)
+		return;
 	JNIEnv *env = attach_thread_jni();
 	if(!env)
 		return;
+	if(E->PushLocalFrame(env, 8) < 0)
+		return;
 	jbyteArray arr = jnibytearray_create(env, buf, buf_size);
-	E->CallVoidMethod(env, session->java_session, session->java_session_event_haptics_frame_meth, arr);
-	E->DeleteLocalRef(env, arr);
-	(*global_vm)->DetachCurrentThread(global_vm);
+	if(arr)
+		E->CallVoidMethod(env, session->java_session, session->java_session_event_haptics_frame_meth, arr);
+	E->PopLocalFrame(env, NULL);
 }
 
 JNIEXPORT void JNICALL JNI_FCN(sessionCreate)(JNIEnv *env, jobject obj, jobject result, jobject connect_info_obj, jstring log_file_str, jboolean log_verbose, jobject java_session)
@@ -442,13 +527,36 @@ JNIEXPORT void JNICALL JNI_FCN(sessionCreate)(JNIEnv *env, jobject obj, jobject 
 
 	session->audio_output = android_chiaki_audio_output_new(log);
 
+	ChiakiAudioSink audio_sink;
+#if CHIAKI_LIB_ENABLE_OPUS
+	session->use_libopus = (chiaki_runtime_tuning_get_audio_backend() == CHIAKI_AUDIO_BACKEND_LIBOPUS);
+	if(session->use_libopus)
+	{
+		session->opus_channels = 2;
+		chiaki_opus_decoder_init(&session->opus_decoder, log);
+		chiaki_opus_decoder_set_cb(&session->opus_decoder, opus_settings_adapter_cb, opus_frame_adapter_cb, session);
+		chiaki_opus_decoder_get_sink(&session->opus_decoder, &audio_sink);
+	}
+	else
+	{
+		android_chiaki_audio_decoder_set_cb(&session->audio_decoder, android_chiaki_audio_output_settings, android_chiaki_audio_output_frame, session->audio_output);
+		android_chiaki_audio_decoder_get_sink(&session->audio_decoder, &audio_sink);
+	}
+#else
+	session->use_libopus = false;
 	android_chiaki_audio_decoder_set_cb(&session->audio_decoder, android_chiaki_audio_output_settings, android_chiaki_audio_output_frame, session->audio_output);
+	android_chiaki_audio_decoder_get_sink(&session->audio_decoder, &audio_sink);
+#endif
 
 	err = chiaki_session_init(&session->session, &connect_info, log);
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
 		CHIAKI_LOGE(log, "JNI ChiakiSession failed to init");
 		android_chiaki_video_decoder_fini(&session->video_decoder);
+#if CHIAKI_LIB_ENABLE_OPUS
+		if(session->use_libopus)
+			chiaki_opus_decoder_fini(&session->opus_decoder);
+#endif
 		android_chiaki_audio_decoder_fini(&session->audio_decoder);
 		android_chiaki_audio_output_free(session->audio_output);
 		free(session);
@@ -506,9 +614,16 @@ JNIEXPORT void JNICALL JNI_FCN(sessionCreate)(JNIEnv *env, jobject obj, jobject 
 	chiaki_session_set_event_cb(&session->session, android_chiaki_event_cb, session);
 	chiaki_session_set_video_sample_cb(&session->session, android_chiaki_video_decoder_video_sample, &session->video_decoder);
 
-	ChiakiAudioSink audio_sink;
-	android_chiaki_audio_decoder_get_sink(&session->audio_decoder, &audio_sink);
 	chiaki_session_set_audio_sink(&session->session, &audio_sink);
+
+	if(connect_info.enable_dualsense)
+	{
+		ChiakiAudioSink haptics_sink = { 0 };
+		haptics_sink.user = session;
+		haptics_sink.header_cb = android_chiaki_haptics_header_cb;
+		haptics_sink.frame_cb = android_chiaki_haptics_frame_cb;
+		chiaki_session_set_haptics_sink(&session->session, &haptics_sink);
+	}
 
 beach:
 	if(!session && log)
@@ -530,8 +645,13 @@ JNIEXPORT void JNICALL JNI_FCN(sessionFree)(JNIEnv *env, jobject obj, jlong ptr)
 	CHIAKI_LOGI(session->log, "Shutting down JNI Session");
 	chiaki_session_fini(&session->session);
 	android_chiaki_video_decoder_fini(&session->video_decoder);
+#if CHIAKI_LIB_ENABLE_OPUS
+	if(session->use_libopus)
+		chiaki_opus_decoder_fini(&session->opus_decoder);
+#endif
 	android_chiaki_audio_decoder_fini(&session->audio_decoder);
 	android_chiaki_audio_output_free(session->audio_output);
+	android_chiaki_adpf_fini();
 	E->DeleteGlobalRef(env, session->java_session);
 	E->DeleteGlobalRef(env, session->java_session_class);
 	CHIAKI_LOGI(session->log, "JNI Session has quit");
@@ -589,6 +709,7 @@ JNIEXPORT void JNICALL JNI_FCN(sessionSetControllerState)(JNIEnv *env, jobject o
 			controller_state.touches[i].x = (uint16_t)E->GetShortField(env, touch, session->java_controller_touch_x);
 			controller_state.touches[i].y = (uint16_t)E->GetShortField(env, touch, session->java_controller_touch_y);
 			controller_state.touches[i].id = (int8_t)E->GetByteField(env, touch, session->java_controller_touch_id);
+			E->DeleteLocalRef(env, touch);
 		}
 		else
 		{
@@ -607,6 +728,44 @@ JNIEXPORT void JNICALL JNI_FCN(sessionSetControllerState)(JNIEnv *env, jobject o
 	controller_state.orient_y = E->GetFloatField(env, controller_state_java, session->java_controller_state_orient_y);
 	controller_state.orient_z = E->GetFloatField(env, controller_state_java, session->java_controller_state_orient_z);
 	controller_state.orient_w = E->GetFloatField(env, controller_state_java, session->java_controller_state_orient_w);
+	chiaki_session_set_controller_state(&session->session, &controller_state);
+}
+
+JNIEXPORT void JNICALL JNI_FCN(sessionSetControllerStateFast)(JNIEnv *env, jobject obj, jlong ptr,
+		jint buttons, jbyte l2_state, jbyte r2_state, jshort left_x, jshort left_y, jshort right_x, jshort right_y,
+		jint t0_x, jint t0_y, jbyte t0_id, jint t1_x, jint t1_y, jbyte t1_id,
+		jfloat gyro_x, jfloat gyro_y, jfloat gyro_z,
+		jfloat accel_x, jfloat accel_y, jfloat accel_z,
+		jfloat orient_x, jfloat orient_y, jfloat orient_z, jfloat orient_w)
+{
+	(void)env; (void)obj;
+	AndroidChiakiSession *session = (AndroidChiakiSession *)ptr;
+	if(!session) return;
+	ChiakiControllerState controller_state;
+	chiaki_controller_state_set_idle(&controller_state);
+	controller_state.buttons = (uint32_t)buttons;
+	controller_state.l2_state = (uint8_t)l2_state;
+	controller_state.r2_state = (uint8_t)r2_state;
+	controller_state.left_x = (int16_t)left_x;
+	controller_state.left_y = (int16_t)left_y;
+	controller_state.right_x = (int16_t)right_x;
+	controller_state.right_y = (int16_t)right_y;
+	controller_state.touches[0].x = (uint16_t)t0_x;
+	controller_state.touches[0].y = (uint16_t)t0_y;
+	controller_state.touches[0].id = (int8_t)t0_id;
+	controller_state.touches[1].x = (uint16_t)t1_x;
+	controller_state.touches[1].y = (uint16_t)t1_y;
+	controller_state.touches[1].id = (int8_t)t1_id;
+	controller_state.gyro_x = gyro_x;
+	controller_state.gyro_y = gyro_y;
+	controller_state.gyro_z = gyro_z;
+	controller_state.accel_x = accel_x;
+	controller_state.accel_y = accel_y;
+	controller_state.accel_z = accel_z;
+	controller_state.orient_x = orient_x;
+	controller_state.orient_y = orient_y;
+	controller_state.orient_z = orient_z;
+	controller_state.orient_w = orient_w;
 	chiaki_session_set_controller_state(&session->session, &controller_state);
 }
 
@@ -642,6 +801,9 @@ static void android_discovery_service_cb(ChiakiDiscoveryHost *hosts, size_t host
 	if(!env)
 		return;
 
+	if(E->PushLocalFrame(env, 64) < 0)
+		return;
+
 	jobjectArray r = E->NewObjectArray(env, hosts_count, service->host_class, NULL);
 
 	for(size_t i=0; i<hosts_count; i++)
@@ -661,24 +823,42 @@ static void android_discovery_service_cb(ChiakiDiscoveryHost *hosts, size_t host
 				break;
 		}
 
+		jobject s_addr = jnistr_from_utf8(env, host->host_addr);
+		jobject s_sys = jnistr_from_utf8(env, host->system_version);
+		jobject s_proto = jnistr_from_utf8(env, host->device_discovery_protocol_version);
+		jobject s_name = jnistr_from_utf8(env, host->host_name);
+		jobject s_type = jnistr_from_utf8(env, host->host_type);
+		jobject s_id = jnistr_from_utf8(env, host->host_id);
+		jobject s_title = jnistr_from_utf8(env, host->running_app_titleid);
+		jobject s_app = jnistr_from_utf8(env, host->running_app_name);
+
 		jobject o = E->NewObject(env, service->host_class, service->host_ctor,
 				state,
 				host->host_request_port,
-				jnistr_from_ascii(env, host->host_addr),
-				jnistr_from_ascii(env, host->system_version),
-				jnistr_from_ascii(env, host->device_discovery_protocol_version),
-				jnistr_from_ascii(env, host->host_name),
-				jnistr_from_ascii(env, host->host_type),
-				jnistr_from_ascii(env, host->host_id),
-				jnistr_from_ascii(env, host->running_app_titleid),
-				jnistr_from_ascii(env, host->running_app_name));
+				s_addr,
+				s_sys,
+				s_proto,
+				s_name,
+				s_type,
+				s_id,
+				s_title,
+				s_app);
 
 		E->SetObjectArrayElement(env, r, i, o);
+		E->DeleteLocalRef(env, o);
+		if(s_addr) E->DeleteLocalRef(env, s_addr);
+		if(s_sys) E->DeleteLocalRef(env, s_sys);
+		if(s_proto) E->DeleteLocalRef(env, s_proto);
+		if(s_name) E->DeleteLocalRef(env, s_name);
+		if(s_type) E->DeleteLocalRef(env, s_type);
+		if(s_id) E->DeleteLocalRef(env, s_id);
+		if(s_title) E->DeleteLocalRef(env, s_title);
+		if(s_app) E->DeleteLocalRef(env, s_app);
 	}
 
 	E->CallVoidMethod(env, service->java_service, service->java_service_hosts_updated_meth, r);
 
-	(*global_vm)->DetachCurrentThread(global_vm);
+	E->PopLocalFrame(env, NULL);
 }
 
 static ChiakiErrorCode sockaddr_from_java(JNIEnv *env, jobject /*InetSocketAddress*/ sockaddr_obj, struct sockaddr **addr, size_t *addr_size)
@@ -886,8 +1066,6 @@ static void android_chiaki_regist_cb(ChiakiRegistEvent *event, void *user)
 
 	if(java_event)
 		E->CallVoidMethod(env, regist->java_regist, regist->java_regist_event_meth, java_event);
-
-	(*global_vm)->DetachCurrentThread(global_vm);
 }
 
 static void android_chiaki_regist_fini_partial(JNIEnv *env, AndroidChiakiRegist *regist)
@@ -1057,21 +1235,218 @@ JNIEXPORT jint JNICALL JNI_FCN(sessionKeyboardReject)(JNIEnv *env, jobject obj, 
 
 JNIEXPORT jboolean JNICALL JNI_FCN(sessionGetStats)(JNIEnv *env, jobject obj, jlong ptr, jlongArray out_stats)
 {
+	(void)obj;
 	AndroidChiakiSession *session = (AndroidChiakiSession *)ptr;
-	if(!session || !out_stats || E->GetArrayLength(env, out_stats) < 6)
+	if(!session || !out_stats)
+		return JNI_FALSE;
+	jsize arr_len = E->GetArrayLength(env, out_stats);
+	if(arr_len < 6)
 		return JNI_FALSE;
 	uint64_t received = 0;
 	uint64_t lost = 0;
-	chiaki_packet_stats_get(&session->session.stream_connection.packet_stats, false, &received, &lost);
-	jlong buf[6];
+	chiaki_packet_stats_get_totals(&session->session.stream_connection.packet_stats, &received, &lost);
+
+	ChiakiVideoStatsSnapshot vstats = { 0 };
+	chiaki_stream_connection_get_video_stats(&session->session.stream_connection, &vstats);
+
+	int32_t frames_lost_total = 0;
+	if(session->session.stream_connection.video_receiver)
+		frames_lost_total = chiaki_video_receiver_get_frames_lost_total(session->session.stream_connection.video_receiver);
+
+	char codec_name[128] = { 0 };
+	uint64_t decoded_frames = 0;
+	double first_frame_ms = 0.0;
+	double avg_dec_us = 0.0;
+	bool fallback_used = false;
+	uint64_t swaps = 0;
+	uint64_t dropped_queue = 0;
+	uint64_t dropped_output = 0;
+	android_chiaki_video_decoder_get_stats(&session->video_decoder, codec_name, sizeof(codec_name),
+			&decoded_frames, &first_frame_ms, &avg_dec_us, &fallback_used, &swaps,
+			&dropped_queue, &dropped_output);
+
+	double effective_fps = -1.0;
+	uint64_t low_cadence_ms = 0;
+	android_chiaki_video_decoder_get_cadence_stats(&session->video_decoder, &effective_fps, &low_cadence_ms);
+
+	AndroidChiakiAudioStats astats = { 0 };
+	android_chiaki_audio_output_get_stats(session->audio_output, &astats);
+
+	ChiakiFeedbackSenderStats fb_stats = { 0 };
+	if(chiaki_mutex_lock(&session->session.stream_connection.feedback_sender_mutex) == CHIAKI_ERR_SUCCESS)
+	{
+		if(session->session.stream_connection.feedback_sender_active)
+			chiaki_feedback_sender_get_stats(&session->session.stream_connection.feedback_sender, &fb_stats);
+		chiaki_mutex_unlock(&session->session.stream_connection.feedback_sender_mutex);
+	}
+	uint64_t now_us = chiaki_time_now_monotonic_us();
+	jlong input_submit_us = -1;
+	uint64_t latest_fb_sample_us = 0;
+	uint64_t latest_fb_dur_us = 0;
+	if(fb_stats.state.count > 0 && fb_stats.state.last_sample_us > latest_fb_sample_us)
+	{
+		latest_fb_sample_us = fb_stats.state.last_sample_us;
+		latest_fb_dur_us = fb_stats.state.last_us;
+	}
+	if(fb_stats.history.count > 0 && fb_stats.history.last_sample_us > latest_fb_sample_us)
+	{
+		latest_fb_sample_us = fb_stats.history.last_sample_us;
+		latest_fb_dur_us = fb_stats.history.last_us;
+	}
+	if(latest_fb_sample_us > 0 && now_us >= latest_fb_sample_us && (now_us - latest_fb_sample_us) <= 10000000ULL)
+		input_submit_us = (jlong)latest_fb_dur_us;
+
+	jlong buf[22];
 	buf[0] = (jlong)session->session.mtu_in;
 	buf[1] = (jlong)session->session.mtu_out;
 	buf[2] = (jlong)session->session.rtt_us;
 	buf[3] = (jlong)received;
 	buf[4] = (jlong)lost;
 	buf[5] = (jlong)session->session.target;
-	E->SetLongArrayRegion(env, out_stats, 0, 6, buf);
+	buf[6] = vstats.valid ? (jlong)(vstats.completed_fps * 100.0) : -1;
+	buf[7] = vstats.valid ? (jlong)vstats.completed_bitrate_bps : -1;
+	buf[8] = (jlong)frames_lost_total;
+	buf[9] = (jlong)decoded_frames;
+	buf[10] = (jlong)astats.xrun_count;
+	buf[11] = (jlong)(first_frame_ms * 100.0);
+	buf[12] = (jlong)avg_dec_us;
+	buf[13] = (effective_fps >= 0.0) ? (jlong)(effective_fps * 100.0) : -100;
+	buf[14] = (jlong)low_cadence_ms;
+	buf[15] = vstats.valid ? 1 : 0;
+	buf[16] = vstats.target_bitrate_valid ? (jlong)vstats.target_bitrate_bps : -1;
+	buf[17] = (jlong)(dropped_queue + dropped_output);
+	buf[18] = input_submit_us;
+	buf[19] = (jlong)dropped_queue;
+	buf[20] = (jlong)dropped_output;
+	buf[21] = (jlong)astats.reopen_count;
+	jsize copy_len = arr_len >= 22 ? 22 : (arr_len >= 15 ? 15 : (arr_len >= 13 ? 13 : (arr_len >= 12 ? 12 : 6)));
+	E->SetLongArrayRegion(env, out_stats, 0, copy_len, buf);
 	return JNI_TRUE;
+}
+
+JNIEXPORT jstring JNICALL JNI_FCN(sessionGetDiagnosticsJson)(JNIEnv *env, jobject obj, jlong ptr)
+{
+	(void)obj;
+	AndroidChiakiSession *session = (AndroidChiakiSession *)ptr;
+	char codec_name[128] = "none";
+	uint64_t decoded_frames = 0;
+	double first_frame_ms = 0.0;
+	double avg_dec_us = 0.0;
+	bool fallback_used = false;
+	uint64_t swaps = 0;
+	uint64_t dropped_queue = 0;
+	uint64_t dropped_output = 0;
+	double effective_fps = -1.0;
+	uint64_t low_cadence_ms = 0;
+	AndroidChiakiAudioStats astats = { 0 };
+	ChiakiFeedbackSenderStats fb_stats = { 0 };
+	ChiakiVideoStatsSnapshot vstats = { 0 };
+	snprintf(astats.audio_api, sizeof(astats.audio_api), "%s", "none");
+	snprintf(astats.sharing_mode, sizeof(astats.sharing_mode), "%s", "none");
+	const char *audio_backend = "libopus";
+
+	if(session)
+	{
+		android_chiaki_video_decoder_get_stats(&session->video_decoder, codec_name, sizeof(codec_name),
+				&decoded_frames, &first_frame_ms, &avg_dec_us, &fallback_used, &swaps,
+				&dropped_queue, &dropped_output);
+		android_chiaki_video_decoder_get_cadence_stats(&session->video_decoder, &effective_fps, &low_cadence_ms);
+		android_chiaki_audio_output_get_stats(session->audio_output, &astats);
+		chiaki_stream_connection_get_video_stats(&session->session.stream_connection, &vstats);
+		audio_backend = session->use_libopus ? "libopus" : "mediacodec";
+		if(chiaki_mutex_lock(&session->session.stream_connection.feedback_sender_mutex) == CHIAKI_ERR_SUCCESS)
+		{
+			if(session->session.stream_connection.feedback_sender_active)
+				chiaki_feedback_sender_get_stats(&session->session.stream_connection.feedback_sender, &fb_stats);
+			chiaki_mutex_unlock(&session->session.stream_connection.feedback_sender_mutex);
+		}
+	}
+	else
+	{
+		audio_backend = (chiaki_runtime_tuning_get_audio_backend() == CHIAKI_AUDIO_BACKEND_LIBOPUS) ? "libopus" : "mediacodec";
+	}
+
+	char json[2048];
+	snprintf(json, sizeof(json),
+		"{\"decoderName\":\"%s\",\"decoderFallback\":%s,\"decodedFrames\":%llu,\"firstFrameMs\":%.2f,\"avgDecodeMs\":%.2f,\"surfaceSwaps\":%llu,"
+		"\"framesDroppedQueue\":%llu,\"framesDroppedOutput\":%llu,"
+		"\"videoStatsValid\":%s,\"completedFps\":%.2f,\"completedBitrateBps\":%llu,\"targetBitrateBps\":%lld,"
+		"\"audioBackend\":\"%s\",\"audioApi\":\"%s\",\"oboeSharing\":\"%s\",\"framesPerBurst\":%d,\"bufferSizeFrames\":%d,"
+		"\"xrunCount\":%llu,\"reopenCount\":%llu,\"neonFecEnabled\":%s,\"adpfActive\":%s,\"recvmmsgEnabled\":%s,"
+		"\"reorderTimeoutUs\":%d,\"fecEarlyFlush\":%s,\"audioPrefillFrames\":%d,\"lowLatencyMode\":%d,"
+		"\"effectiveContentFps\":%.2f,\"lowCadenceMs\":%llu,"
+		"\"feedbackStateCount\":%llu,\"feedbackStateAvgUs\":%.1f,\"feedbackStateMaxUs\":%llu,\"feedbackStateLastUs\":%llu,"
+		"\"feedbackHistoryCount\":%llu,\"feedbackHistoryAvgUs\":%.1f,\"feedbackHistoryMaxUs\":%llu,\"feedbackHistoryLastUs\":%llu}",
+		codec_name, fallback_used ? "true" : "false", (unsigned long long)decoded_frames, first_frame_ms, avg_dec_us / 1000.0, (unsigned long long)swaps,
+		(unsigned long long)dropped_queue, (unsigned long long)dropped_output,
+		vstats.valid ? "true" : "false", vstats.valid ? vstats.completed_fps : -1.0,
+		(unsigned long long)(vstats.valid ? vstats.completed_bitrate_bps : 0),
+		vstats.target_bitrate_valid ? (long long)vstats.target_bitrate_bps : -1LL,
+		audio_backend, astats.audio_api, astats.sharing_mode, astats.frames_per_burst, astats.buffer_size_frames,
+		(unsigned long long)astats.xrun_count, (unsigned long long)astats.reopen_count,
+		chiaki_runtime_tuning_is_neon_fec_enabled() ? "true" : "false",
+		android_chiaki_adpf_is_active() ? "true" : "false",
+		chiaki_runtime_tuning_get_recvmmsg_enabled() ? "true" : "false",
+		chiaki_runtime_tuning_get_reorder_timeout_us(),
+		chiaki_runtime_tuning_get_fec_early_flush() ? "true" : "false",
+		chiaki_runtime_tuning_get_audio_prefill_frames(),
+		chiaki_runtime_tuning_get_low_latency_mode(),
+		effective_fps,
+		(unsigned long long)low_cadence_ms,
+		(unsigned long long)fb_stats.state.count, fb_stats.state.average_us, (unsigned long long)fb_stats.state.max_us, (unsigned long long)fb_stats.state.last_us,
+		(unsigned long long)fb_stats.history.count, fb_stats.history.average_us, (unsigned long long)fb_stats.history.max_us, (unsigned long long)fb_stats.history.last_us);
+	return jnistr_from_utf8(env, json);
+}
+
+JNIEXPORT void JNICALL JNI_FCN(nativeSetRuntimeKnobs)(JNIEnv *env, jobject obj,
+		jint reorder_timeout_us, jboolean fec_early_flush, jint audio_prefill_frames,
+		jint low_latency_mode, jint audio_backend, jint oboe_sharing_mode, jboolean recvmmsg_enabled)
+{
+	(void)env; (void)obj;
+	chiaki_runtime_tuning_set_reorder_timeout_us(reorder_timeout_us);
+	chiaki_runtime_tuning_set_fec_early_flush((bool)fec_early_flush);
+	chiaki_runtime_tuning_set_audio_prefill_frames(audio_prefill_frames);
+	chiaki_runtime_tuning_set_low_latency_mode(low_latency_mode);
+	chiaki_runtime_tuning_set_audio_backend(audio_backend);
+	chiaki_runtime_tuning_set_oboe_sharing_mode(oboe_sharing_mode);
+	chiaki_runtime_tuning_set_recvmmsg_enabled((bool)recvmmsg_enabled);
+}
+
+JNIEXPORT jstring JNICALL JNI_FCN(nativeRunVideoSelftest)(JNIEnv *env, jobject obj, jobject surface, jboolean hevc)
+{
+	(void)obj;
+	char codec_name[128] = "unknown";
+	double first_ms = 0.0;
+	bool fallback_used = false;
+	bool ok = android_chiaki_video_run_selftest(env, surface, hevc, &global_log, codec_name, sizeof(codec_name), &first_ms, &fallback_used);
+	char json[320];
+	snprintf(json, sizeof(json),
+		"{\"ok\":%s,\"mime\":\"%s\",\"codecName\":\"%s\",\"firstFrameMs\":%.2f,\"fallbackUsed\":%s}",
+		ok ? "true" : "false",
+		hevc ? "video/hevc" : "video/avc",
+		codec_name,
+		first_ms,
+		fallback_used ? "true" : "false");
+	return jnistr_from_utf8(env, json);
+}
+
+JNIEXPORT jstring JNICALL JNI_FCN(nativeRunAudioSelftest)(JNIEnv *env, jobject obj)
+{
+	(void)obj;
+	AndroidChiakiAudioStats stats = { 0 };
+	double open_ms = 0.0;
+	bool ok = android_chiaki_audio_run_selftest(&global_log, &stats, &open_ms);
+	char json[384];
+	snprintf(json, sizeof(json),
+		"{\"ok\":%s,\"audioApi\":\"%s\",\"sharingMode\":\"%s\",\"framesPerBurst\":%d,\"bufferSizeFrames\":%d,\"openMs\":%.2f,\"xrunCount\":%llu}",
+		ok ? "true" : "false",
+		stats.audio_api,
+		stats.sharing_mode,
+		stats.frames_per_burst,
+		stats.buffer_size_frames,
+		open_ms,
+		(unsigned long long)stats.xrun_count);
+	return jnistr_from_utf8(env, json);
 }
 
 JNIEXPORT void JNICALL JNI_FCN(sessionSetHapticsEnabled)(JNIEnv *env, jobject obj, jlong ptr, jboolean enabled)

@@ -13,8 +13,13 @@ add_library(chiaki-jni SHARED
         src/main/cpp/audio-decoder.c
         src/main/cpp/audio-output.h
         src/main/cpp/audio-output.cpp
+        src/main/cpp/thread-tuning.h
+        src/main/cpp/thread-tuning.c
         src/main/cpp/circular-fifo.hpp)
 target_link_libraries(chiaki-jni chiaki-lib)
+if(CMAKE_C_COMPILER_ID STREQUAL GNU OR CMAKE_C_COMPILER_ID STREQUAL Clang)
+	target_compile_options(chiaki-jni PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:-O3>)
+endif()
 
 find_library(ANDROID_LIB_LOG log)
 find_library(ANDROID_LIB_MEDIANDK mediandk)

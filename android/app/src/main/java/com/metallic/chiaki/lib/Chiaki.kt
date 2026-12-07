@@ -117,10 +117,36 @@ private class ChiakiNative
 		@JvmStatic external fun sessionJoin(ptr: Long): Int
 		@JvmStatic external fun sessionSetSurface(ptr: Long, surface: Surface?)
 		@JvmStatic external fun sessionSetControllerState(ptr: Long, controllerState: ControllerState)
+		@JvmStatic external fun sessionSetControllerStateFast(
+			ptr: Long,
+			buttons: Int,
+			l2State: Byte,
+			r2State: Byte,
+			leftX: Short,
+			leftY: Short,
+			rightX: Short,
+			rightY: Short,
+			t0x: Int,
+			t0y: Int,
+			t0id: Byte,
+			t1x: Int,
+			t1y: Int,
+			t1id: Byte,
+			gyroX: Float,
+			gyroY: Float,
+			gyroZ: Float,
+			accelX: Float,
+			accelY: Float,
+			accelZ: Float,
+			orientX: Float,
+			orientY: Float,
+			orientZ: Float,
+			orientW: Float
+		)
 		@JvmStatic external fun sessionSetLoginPin(ptr: Long, pin: String)
 		@JvmStatic external fun discoveryServiceCreate(result: CreateResult, options: DiscoveryServiceOptions, javaService: DiscoveryService)
 		@JvmStatic external fun discoveryServiceFree(ptr: Long)
-		@JvmStatic external fun discoveryServiceWakeup(ptr: Long, host: String, userCredential: Long, ps5: Boolean)
+		@JvmStatic external fun discoveryServiceWakeup(ptr: Long, host: String, userCredential: Long, ps5: Boolean): Int
 		@JvmStatic external fun registStart(result: CreateResult, registInfo: RegistInfo, javaLog: ChiakiLog, javaRegist: Regist)
 		@JvmStatic external fun registStop(ptr: Long)
 		@JvmStatic external fun registFree(ptr: Long)
@@ -135,6 +161,18 @@ private class ChiakiNative
 		@JvmStatic external fun sessionKeyboardAccept(ptr: Long): Int
 		@JvmStatic external fun sessionKeyboardReject(ptr: Long): Int
 		@JvmStatic external fun sessionGetStats(ptr: Long, outStats: LongArray): Boolean
+		@JvmStatic external fun sessionGetDiagnosticsJson(ptr: Long): String?
+		@JvmStatic external fun nativeSetRuntimeKnobs(
+			reorderTimeoutUs: Int,
+			fecEarlyFlush: Boolean,
+			audioPrefillFrames: Int,
+			lowLatencyMode: Int,
+			audioBackend: Int,
+			oboeSharingMode: Int,
+			recvmmsgEnabled: Boolean
+		)
+		@JvmStatic external fun nativeRunVideoSelftest(surface: Surface, hevc: Boolean): String?
+		@JvmStatic external fun nativeRunAudioSelftest(): String?
 		@JvmStatic external fun sessionSetHapticsEnabled(ptr: Long, enabled: Boolean)
 		@JvmStatic external fun sessionSetDisplaySinkEnabled(ptr: Long, enabled: Boolean)
 
@@ -382,8 +420,53 @@ data class SessionStats(
 	val rttUs: Long,
 	val packetsReceived: Long,
 	val packetsLost: Long,
-	val targetValue: Int
+	val targetValue: Int,
+	val completedFps: Double = -1.0,
+	val completedBitrateMbps: Double = -1.0,
+	val framesLostTotal: Long = 0L,
+	val videoDecodedFrames: Long = 0L,
+	val audioXruns: Long = 0L,
+	val firstFrameLatencyMs: Double = 0.0,
+	val frameDecodeMs: Double = 0.0,
+	val effectiveContentFps: Double = -1.0,
+	val lowCadenceMs: Long = 0L,
+	val videoStatsValid: Boolean = false,
+	val targetBitrateMbps: Double = -1.0,
+	val decoderDroppedFrames: Long = 0L,
+	val inputSubmitMs: Double = -1.0,
+	val decoderDroppedQueue: Long = 0L,
+	val decoderDroppedOutput: Long = 0L,
+	val audioReopenCount: Long = 0L
 )
+
+object ChiakiRuntimeNative {
+	fun setRuntimeKnobs(
+		reorderTimeoutUs: Int,
+		fecEarlyFlush: Boolean,
+		audioPrefillFrames: Int,
+		lowLatencyMode: Int,
+		audioBackend: Int,
+		oboeSharingMode: Int,
+		recvmmsgEnabled: Boolean
+	) = ChiakiNative.nativeSetRuntimeKnobs(
+		reorderTimeoutUs,
+		fecEarlyFlush,
+		audioPrefillFrames,
+		lowLatencyMode,
+		audioBackend,
+		oboeSharingMode,
+		recvmmsgEnabled
+	)
+
+	fun getDiagnosticsJson(sessionPtr: Long = 0L): String? =
+		ChiakiNative.sessionGetDiagnosticsJson(sessionPtr)
+
+	fun runVideoSelftest(surface: Surface, hevc: Boolean): String? =
+		ChiakiNative.nativeRunVideoSelftest(surface, hevc)
+
+	fun runAudioSelftest(): String? =
+		ChiakiNative.nativeRunAudioSelftest()
+}
 
 sealed class Event
 object ConnectedEvent: Event()
@@ -416,6 +499,7 @@ class Session(connectInfo: ConnectInfo, logFile: String?, logVerbose: Boolean)
 	}
 
 	private var nativePtr: Long
+	private val statsBuffer = LongArray(22)
 	var eventCallback: ((event: Event) -> Unit)? = null
 
 	init
@@ -469,6 +553,37 @@ class Session(connectInfo: ConnectInfo, logFile: String?, logVerbose: Boolean)
 
 	fun setSurface(surface: Surface?) = ChiakiNative.sessionSetSurface(nativePtr, surface)
 	fun setControllerState(controllerState: ControllerState) = ChiakiNative.sessionSetControllerState(nativePtr, controllerState)
+	fun setControllerStateFast(controllerState: ControllerState) {
+		if(nativePtr == 0L) return
+		val t0 = controllerState.touches.getOrNull(0)
+		val t1 = controllerState.touches.getOrNull(1)
+		ChiakiNative.sessionSetControllerStateFast(
+			nativePtr,
+			controllerState.buttons.toInt(),
+			controllerState.l2State.toByte(),
+			controllerState.r2State.toByte(),
+			controllerState.leftX,
+			controllerState.leftY,
+			controllerState.rightX,
+			controllerState.rightY,
+			t0?.x?.toInt() ?: 0,
+			t0?.y?.toInt() ?: 0,
+			t0?.id ?: -1,
+			t1?.x?.toInt() ?: 0,
+			t1?.y?.toInt() ?: 0,
+			t1?.id ?: -1,
+			controllerState.gyroX,
+			controllerState.gyroY,
+			controllerState.gyroZ,
+			controllerState.accelX,
+			controllerState.accelY,
+			controllerState.accelZ,
+			controllerState.orientX,
+			controllerState.orientY,
+			controllerState.orientZ,
+			controllerState.orientW
+		)
+	}
 	fun setLoginPin(pin: String) = ChiakiNative.sessionSetLoginPin(nativePtr, pin)
 
 	fun requestIdr() = ErrorCode(ChiakiNative.sessionRequestIdr(nativePtr))
@@ -482,21 +597,47 @@ class Session(connectInfo: ConnectInfo, logFile: String?, logVerbose: Boolean)
 	fun setHapticsEnabled(enabled: Boolean) = ChiakiNative.sessionSetHapticsEnabled(nativePtr, enabled)
 	fun setDisplaySinkEnabled(enabled: Boolean) = ChiakiNative.sessionSetDisplaySinkEnabled(nativePtr, enabled)
 
+	fun getDiagnosticsJson(): String? =
+		if(nativePtr == 0L) null else ChiakiNative.sessionGetDiagnosticsJson(nativePtr)
+
 	fun getStats(): SessionStats?
 	{
 		if(nativePtr == 0L)
 			return null
-		val out = LongArray(6)
-		if(!ChiakiNative.sessionGetStats(nativePtr, out))
-			return null
-		return SessionStats(
-			mtuIn = out[0],
-			mtuOut = out[1],
-			rttUs = out[2],
-			packetsReceived = out[3],
-			packetsLost = out[4],
-			targetValue = out[5].toInt()
-		)
+		synchronized(statsBuffer) {
+			if(!ChiakiNative.sessionGetStats(nativePtr, statsBuffer))
+				return null
+			val videoValid = statsBuffer[15] != 0L
+			val completedFps = if(videoValid && statsBuffer[6] >= 0L) statsBuffer[6] / 100.0 else -1.0
+			val completedMbps = if(videoValid && statsBuffer[7] >= 0L) statsBuffer[7] / 1_000_000.0 else -1.0
+			val effectiveContentFps = if(statsBuffer[13] >= 0L) statsBuffer[13] / 100.0 else -1.0
+			val targetBitrateMbps = if(statsBuffer[16] >= 0L) statsBuffer[16] / 1_000_000.0 else -1.0
+			val inputSubmitMs = if(statsBuffer[18] >= 0L) statsBuffer[18] / 1000.0 else -1.0
+			return SessionStats(
+				mtuIn = statsBuffer[0],
+				mtuOut = statsBuffer[1],
+				rttUs = statsBuffer[2],
+				packetsReceived = statsBuffer[3],
+				packetsLost = statsBuffer[4],
+				targetValue = statsBuffer[5].toInt(),
+				completedFps = completedFps,
+				completedBitrateMbps = completedMbps,
+				framesLostTotal = statsBuffer[8],
+				videoDecodedFrames = statsBuffer[9],
+				audioXruns = statsBuffer[10],
+				firstFrameLatencyMs = statsBuffer[11] / 100.0,
+				frameDecodeMs = statsBuffer[12] / 1000.0,
+				effectiveContentFps = effectiveContentFps,
+				lowCadenceMs = statsBuffer[14],
+				videoStatsValid = videoValid,
+				targetBitrateMbps = targetBitrateMbps,
+				decoderDroppedFrames = statsBuffer[17],
+				inputSubmitMs = inputSubmitMs,
+				decoderDroppedQueue = statsBuffer[19],
+				decoderDroppedOutput = statsBuffer[20],
+				audioReopenCount = statsBuffer[21]
+			)
+		}
 	}
 
 	fun createAudioSender(): AudioSender?
@@ -659,7 +800,7 @@ class DiscoveryService(
 	companion object
 	{
 		fun wakeup(service: DiscoveryService?, host: String, userCredential: ULong, ps5: Boolean) =
-			ChiakiNative.discoveryServiceWakeup(service?.nativePtr ?: 0, host, userCredential.toLong(), ps5)
+			ErrorCode(ChiakiNative.discoveryServiceWakeup(service?.nativePtr ?: 0, host, userCredential.toLong(), ps5))
 	}
 
 	private var nativePtr: Long
