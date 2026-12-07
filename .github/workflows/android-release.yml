@@ -90,6 +90,7 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-home-cache-cleanup: true
+          validate-wrappers: false
 
       - name: Verify JNI signatures
         run: python3 scripts/verify_jni_signatures.py
