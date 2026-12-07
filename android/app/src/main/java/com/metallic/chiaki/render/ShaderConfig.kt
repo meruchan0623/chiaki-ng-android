@@ -21,7 +21,8 @@ enum class ScaleMode(val id: String) {
 enum class SharpeningMode(val id: String) {
     OFF("off"),
     CAS("cas"),
-    RCAS("rcas");
+    RCAS("rcas"),
+    FSR("fsr");
 
     companion object {
         fun fromId(id: String?): SharpeningMode =
@@ -53,11 +54,19 @@ data class ShaderConfig(
 ) {
     fun needsGlPipeline(): Boolean {
         if (forceGlPipeline) return true
-        if (scaleMode != ScaleMode.FIT) return true
         if (abs(customZoom - 1.0f) > 0.001f) return true
         if (shadowBoostPercent > 0) return true
         if (sharpeningMode != SharpeningMode.OFF && sharpeningStrength > 0.001f) return true
         if (debandingEnabled) return true
+        if (abs(brightness) > 0.001f) return true
+        if (abs(contrast - 1.0f) > 0.001f) return true
+        if (abs(saturation - 1.0f) > 0.001f) return true
+        if (abs(gamma - 1.0f) > 0.001f) return true
+        if (abs(colorTemperature) > 0.001f) return true
+        return false
+    }
+
+    fun hasActiveColorAdjust(): Boolean {
         if (abs(brightness) > 0.001f) return true
         if (abs(contrast - 1.0f) > 0.001f) return true
         if (abs(saturation - 1.0f) > 0.001f) return true
@@ -71,8 +80,19 @@ data class ShaderConfig(
      * Uses display black and 5%-of-reference-white shadow range delinearized into output transfer.
      */
     fun computeShadowCurve(): FloatArray {
+        val out = FloatArray(3)
+        computeShadowCurveInto(out)
+        return out
+    }
+
+    fun computeShadowCurveInto(out: FloatArray) {
         val percent = shadowBoostPercent.coerceIn(0, 100)
-        if (percent <= 0) return floatArrayOf(0f, 0f, 0f)
+        if (percent <= 0) {
+            out[0] = 0f
+            out[1] = 0f
+            out[2] = 0f
+            return
+        }
 
         val minLuma = 0.0f
         val maxLuma = 1.0f
@@ -82,9 +102,16 @@ data class ShaderConfig(
         val limit = delinearize(shadowLimit, hdrOutput)
         val floor = max(black, 0.0f)
         val span = limit - floor
-        if (span <= 1e-6f) return floatArrayOf(0f, 0f, 0f)
+        if (span <= 1e-6f) {
+            out[0] = 0f
+            out[1] = 0f
+            out[2] = 0f
+            return
+        }
 
-        return floatArrayOf(floor, 1.0f / span, 1.5f * percent / 100.0f)
+        out[0] = floor
+        out[1] = 1.0f / span
+        out[2] = 1.5f * percent / 100.0f
     }
 
     companion object {

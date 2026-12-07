@@ -7,6 +7,9 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process
 import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
@@ -43,10 +46,19 @@ class ChiakiGlRenderer(
     private val configRef = AtomicReference(ShaderConfig())
     private val frameAvailable = AtomicBoolean(false)
 
+    private val surfaceLock = Any()
+    @Volatile
+    private var released = false
     private var programId = 0
     private var oesTextureId = 0
+    private var vaoId = 0
+    private var vboId = 0
     private var surfaceTexture: SurfaceTexture? = null
     private var outputSurface: Surface? = null
+    private var frameAvailableThread: HandlerThread? = null
+    private var frameAvailableHandler: Handler? = null
+
+    val presentationMetrics = GlPresentationMetrics()
 
     private var viewWidth = 1
     private var viewHeight = 1
@@ -57,6 +69,13 @@ class ChiakiGlRenderer(
 
     private val mvpMatrix = FloatArray(16)
     private val texMatrix = FloatArray(16)
+    private val shadowCurveBuf = FloatArray(3)
+    private var lastUploadedConfig: ShaderConfig? = null
+    private var lastUploadedViewWidth = -1
+    private var lastUploadedViewHeight = -1
+    private var lastUploadedVideoWidth = -1
+    private var lastUploadedVideoHeight = -1
+    private var quadCoversViewport = false
 
     // Uniform locations
     private var uMvpMatrixLoc = -1
@@ -69,6 +88,7 @@ class ChiakiGlRenderer(
     private var uDebandEnabledLoc = -1
     private var uDebandThresholdLoc = -1
     private var uDebandIterationsLoc = -1
+    private var uColorAdjustActiveLoc = -1
     private var uBrightnessLoc = -1
     private var uContrastLoc = -1
     private var uSaturationLoc = -1
@@ -98,6 +118,7 @@ class ChiakiGlRenderer(
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        released = false
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         programId = createProgram(
             ShaderPrograms.VERTEX_SHADER_ES300,
@@ -118,11 +139,38 @@ class ChiakiGlRenderer(
         uDebandEnabledLoc = GLES30.glGetUniformLocation(programId, "uDebandEnabled")
         uDebandThresholdLoc = GLES30.glGetUniformLocation(programId, "uDebandThreshold")
         uDebandIterationsLoc = GLES30.glGetUniformLocation(programId, "uDebandIterations")
+        uColorAdjustActiveLoc = GLES30.glGetUniformLocation(programId, "uColorAdjustActive")
         uBrightnessLoc = GLES30.glGetUniformLocation(programId, "uBrightness")
         uContrastLoc = GLES30.glGetUniformLocation(programId, "uContrast")
         uSaturationLoc = GLES30.glGetUniformLocation(programId, "uSaturation")
         uGammaLoc = GLES30.glGetUniformLocation(programId, "uGamma")
         uColorTempLoc = GLES30.glGetUniformLocation(programId, "uColorTemp")
+
+        // Create static VAO + VBO once to avoid per-frame client-side vertex array overhead
+        val vaos = IntArray(1)
+        val vbos = IntArray(1)
+        GLES30.glGenVertexArrays(1, vaos, 0)
+        GLES30.glGenBuffers(1, vbos, 0)
+        vaoId = vaos[0]
+        vboId = vbos[0]
+        GLES30.glBindVertexArray(vaoId)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vboId)
+        vertexBuffer.position(0)
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, QUAD_VERTICES.size * 4, vertexBuffer, GLES30.GL_STATIC_DRAW)
+        val stride = 4 * 4
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, stride, 0)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, stride, 2 * 4)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+        GLES30.glBindVertexArray(0)
+
+        lastUploadedConfig = null
+        lastUploadedViewWidth = -1
+        lastUploadedViewHeight = -1
+        lastUploadedVideoWidth = -1
+        lastUploadedVideoHeight = -1
+        presentationMetrics.reset()
 
         val textures = IntArray(1)
         GLES30.glGenTextures(1, textures, 0)
@@ -151,16 +199,24 @@ class ChiakiGlRenderer(
 
         Matrix.setIdentityM(texMatrix, 0)
 
-        val st = SurfaceTexture(oesTextureId).apply {
-            setDefaultBufferSize(videoWidth, videoHeight)
-            setOnFrameAvailableListener {
-                frameAvailable.set(true)
-                requestRender()
+        val surface = synchronized(surfaceLock) {
+            releaseSurfaceResourcesLocked()
+            val bgThread = HandlerThread("chiaki-gl-frame", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
+            val bgHandler = Handler(bgThread.looper)
+            frameAvailableThread = bgThread
+            frameAvailableHandler = bgHandler
+
+            val st = SurfaceTexture(oesTextureId).apply {
+                setDefaultBufferSize(videoWidth, videoHeight)
+                setOnFrameAvailableListener({
+                    presentationMetrics.onFrameReady()
+                    frameAvailable.set(true)
+                    requestRender()
+                }, bgHandler)
             }
+            surfaceTexture = st
+            Surface(st).also { outputSurface = it }
         }
-        surfaceTexture = st
-        val surface = Surface(st)
-        outputSurface = surface
         onSurfaceAvailable(surface)
     }
 
@@ -171,78 +227,122 @@ class ChiakiGlRenderer(
     }
 
     override fun onDrawFrame(gl: GL10?) {
-        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
-        val st = surfaceTexture ?: return
-        if (frameAvailable.compareAndSet(true, false)) {
-            try {
-                st.updateTexImage()
-                st.getTransformMatrix(texMatrix)
-            } catch (e: Exception) {
-                Log.w(TAG, "updateTexImage failed: ${e.message}")
-                return
+        if (released) return
+        var consumedNewFrame = false
+        synchronized(surfaceLock) {
+            val st = surfaceTexture
+            if (released || st == null) return
+            if (frameAvailable.compareAndSet(true, false)) {
+                try {
+                    st.updateTexImage()
+                    st.getTransformMatrix(texMatrix)
+                    presentationMetrics.onFrameConsumed()
+                    consumedNewFrame = true
+                } catch (e: Exception) {
+                    Log.w(TAG, "updateTexImage failed: ${e.message}")
+                    return
+                }
             }
         }
 
         if (programId == 0) return
+        val submitStartNs = if (consumedNewFrame) System.nanoTime() else 0L
         val cfg = configRef.get()
-        computeMvpMatrix(cfg)
+        val vw = videoWidth.coerceAtLeast(1)
+        val vh = videoHeight.coerceAtLeast(1)
+        val dimsChanged = viewWidth != lastUploadedViewWidth ||
+            viewHeight != lastUploadedViewHeight ||
+            vw != lastUploadedVideoWidth ||
+            vh != lastUploadedVideoHeight
+        val cfgChanged = cfg != lastUploadedConfig
+
+        if (dimsChanged || cfgChanged) {
+            computeMvpMatrix(cfg)
+        }
+        if (!quadCoversViewport) {
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        }
 
         GLES30.glUseProgram(programId)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
-        GLES30.glUniform1i(uTextureLoc, 0)
-
-        GLES30.glUniformMatrix4fv(uMvpMatrixLoc, 1, false, mvpMatrix, 0)
         GLES30.glUniformMatrix4fv(uTexMatrixLoc, 1, false, texMatrix, 0)
-        GLES30.glUniform2f(
-            uTexelSizeLoc,
-            1.0f / videoWidth.coerceAtLeast(1),
-            1.0f / videoHeight.coerceAtLeast(1)
-        )
 
-        val shadowCurve = cfg.computeShadowCurve()
-        GLES30.glUniform3f(uShadowCurveLoc, shadowCurve[0], shadowCurve[1], shadowCurve[2])
-
-        val sharpenModeInt = when (cfg.sharpeningMode) {
-            SharpeningMode.OFF -> 0
-            SharpeningMode.CAS -> 1
-            SharpeningMode.RCAS -> 2
+        if (lastUploadedConfig == null) {
+            GLES30.glUniform1i(uTextureLoc, 0)
         }
-        GLES30.glUniform1i(uSharpenModeLoc, sharpenModeInt)
-        GLES30.glUniform1f(uSharpenStrengthLoc, cfg.sharpeningStrength.coerceIn(0f, 1f))
 
-        GLES30.glUniform1i(uDebandEnabledLoc, if (cfg.debandingEnabled) 1 else 0)
-        GLES30.glUniform1f(uDebandThresholdLoc, cfg.debandingThreshold.coerceIn(0f, 1f))
-        GLES30.glUniform1i(uDebandIterationsLoc, cfg.debandingIterations.coerceIn(1, 4))
+        if (dimsChanged || cfgChanged) {
+            GLES30.glUniformMatrix4fv(uMvpMatrixLoc, 1, false, mvpMatrix, 0)
+        }
 
-        GLES30.glUniform1f(uBrightnessLoc, cfg.brightness.coerceIn(-0.5f, 0.5f))
-        GLES30.glUniform1f(uContrastLoc, cfg.contrast.coerceIn(0.5f, 2.0f))
-        GLES30.glUniform1f(uSaturationLoc, cfg.saturation.coerceIn(0.0f, 2.0f))
-        GLES30.glUniform1f(uGammaLoc, cfg.gamma.coerceIn(0.5f, 2.5f))
-        GLES30.glUniform1f(uColorTempLoc, cfg.colorTemperature.coerceIn(-1.0f, 1.0f))
+        if (dimsChanged || lastUploadedConfig == null) {
+            GLES30.glUniform2f(uTexelSizeLoc, 1.0f / vw, 1.0f / vh)
+            lastUploadedViewWidth = viewWidth
+            lastUploadedViewHeight = viewHeight
+            lastUploadedVideoWidth = vw
+            lastUploadedVideoHeight = vh
+        }
 
-        val stride = 4 * 4
-        vertexBuffer.position(0)
-        GLES30.glEnableVertexAttribArray(0)
-        GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, stride, vertexBuffer)
+        if (cfgChanged) {
+            cfg.computeShadowCurveInto(shadowCurveBuf)
+            GLES30.glUniform3f(uShadowCurveLoc, shadowCurveBuf[0], shadowCurveBuf[1], shadowCurveBuf[2])
 
-        vertexBuffer.position(2)
-        GLES30.glEnableVertexAttribArray(1)
-        GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, stride, vertexBuffer)
+            val sharpenModeInt = when (cfg.sharpeningMode) {
+                SharpeningMode.OFF -> 0
+                SharpeningMode.CAS -> 1
+                SharpeningMode.RCAS -> 2
+                SharpeningMode.FSR -> 3
+            }
+            GLES30.glUniform1i(uSharpenModeLoc, sharpenModeInt)
+            GLES30.glUniform1f(uSharpenStrengthLoc, cfg.sharpeningStrength.coerceIn(0f, 1f))
 
+            GLES30.glUniform1i(uDebandEnabledLoc, if (cfg.debandingEnabled) 1 else 0)
+            GLES30.glUniform1f(uDebandThresholdLoc, cfg.debandingThreshold.coerceIn(0f, 1f))
+            GLES30.glUniform1i(uDebandIterationsLoc, cfg.debandingIterations.coerceIn(1, 4))
+
+            val colorActive = cfg.hasActiveColorAdjust()
+            GLES30.glUniform1i(uColorAdjustActiveLoc, if (colorActive) 1 else 0)
+            GLES30.glUniform1f(uBrightnessLoc, cfg.brightness.coerceIn(-0.5f, 0.5f))
+            GLES30.glUniform1f(uContrastLoc, cfg.contrast.coerceIn(0.5f, 2.0f))
+            GLES30.glUniform1f(uSaturationLoc, cfg.saturation.coerceIn(0.0f, 2.0f))
+            GLES30.glUniform1f(uGammaLoc, cfg.gamma.coerceIn(0.5f, 2.5f))
+            GLES30.glUniform1f(uColorTempLoc, cfg.colorTemperature.coerceIn(-1.0f, 1.0f))
+            lastUploadedConfig = cfg
+        }
+
+        GLES30.glBindVertexArray(vaoId)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        GLES30.glBindVertexArray(0)
 
-        GLES30.glDisableVertexAttribArray(0)
-        GLES30.glDisableVertexAttribArray(1)
+        if (consumedNewFrame) {
+            val submitUs = ((System.nanoTime() - submitStartNs) / 1000L).coerceAtLeast(0L)
+            presentationMetrics.onFramePresented(submitUs)
+        }
     }
 
-    fun release() {
-        onSurfaceReleased()
+    private fun releaseSurfaceResourcesLocked() {
+        surfaceTexture?.setOnFrameAvailableListener(null)
+        frameAvailableHandler?.removeCallbacksAndMessages(null)
+        frameAvailableHandler = null
+        frameAvailableThread?.quitSafely()
+        frameAvailableThread = null
         outputSurface?.release()
         outputSurface = null
         surfaceTexture?.release()
         surfaceTexture = null
+    }
+
+    fun releaseGlObjects() {
+        if (vaoId != 0) {
+            GLES30.glDeleteVertexArrays(1, intArrayOf(vaoId), 0)
+            vaoId = 0
+        }
+        if (vboId != 0) {
+            GLES30.glDeleteBuffers(1, intArrayOf(vboId), 0)
+            vboId = 0
+        }
         if (programId != 0) {
             GLES30.glDeleteProgram(programId)
             programId = 0
@@ -250,6 +350,14 @@ class ChiakiGlRenderer(
         if (oesTextureId != 0) {
             GLES30.glDeleteTextures(1, intArrayOf(oesTextureId), 0)
             oesTextureId = 0
+        }
+    }
+
+    fun release() {
+        released = true
+        onSurfaceReleased()
+        synchronized(surfaceLock) {
+            releaseSurfaceResourcesLocked()
         }
     }
 
@@ -282,7 +390,10 @@ class ChiakiGlRenderer(
         }
 
         val zoom = cfg.customZoom.coerceIn(0.5f, 2.5f)
-        Matrix.scaleM(mvpMatrix, 0, scaleX * zoom, scaleY * zoom, 1.0f)
+        val finalScaleX = scaleX * zoom
+        val finalScaleY = scaleY * zoom
+        quadCoversViewport = kotlin.math.abs(finalScaleX) >= 0.999f && kotlin.math.abs(finalScaleY) >= 0.999f
+        Matrix.scaleM(mvpMatrix, 0, finalScaleX, finalScaleY, 1.0f)
     }
 
     private fun compileShader(type: Int, source: String): Int {

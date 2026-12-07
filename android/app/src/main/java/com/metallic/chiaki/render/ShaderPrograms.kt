@@ -5,10 +5,11 @@ package com.metallic.chiaki.render
 /**
  * OpenGL ES 3.00 shader sources for Chiaki video post-processing:
  * - External OES texture sampling from MediaCodec SurfaceTexture
+ * - Vertex-precomputed cardinal neighbor UVs (eliminates fragment dependent ALU texture offsets)
  * - Debanding (directional multi-tap gradient smoothing)
- * - CAS / RCAS sharpening (AMD FidelityFX Contrast Adaptive / Robust CAS)
+ * - CAS / RCAS / FSR 1.0 (EASU + RCAS) spatial sharpening ported from gui/res/shaders/FSR.glsl
  * - ShadowBoost (ported directly from gui/src/shadowboost.cpp)
- * - Color adjustments (brightness, contrast, saturation, gamma, color temperature)
+ * - Fast-path bypassed color adjustments
  * - Aspect-ratio & Zoom-to-Fill vertex transform
  */
 object ShaderPrograms {
@@ -21,12 +22,18 @@ layout(location = 1) in vec2 aTexCoord;
 
 uniform mat4 uMvpMatrix;
 uniform mat4 uTexMatrix;
+uniform vec2 uTexelSize;
 
 out vec2 vTexCoord;
+out vec4 vNeighborCardinal0; // xy = top (0, -dy), zw = left (-dx, 0)
+out vec4 vNeighborCardinal1; // xy = right (dx, 0), zw = bottom (0, dy)
 
 void main() {
     gl_Position = uMvpMatrix * vec4(aPosition, 0.0, 1.0);
-    vTexCoord = (uTexMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
+    vec2 uv = (uTexMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
+    vTexCoord = uv;
+    vNeighborCardinal0 = vec4(uv + vec2(0.0, -uTexelSize.y), uv + vec2(-uTexelSize.x, 0.0));
+    vNeighborCardinal1 = vec4(uv + vec2(uTexelSize.x, 0.0), uv + vec2(0.0, uTexelSize.y));
 }
 """
 
@@ -35,6 +42,8 @@ void main() {
 precision highp float;
 
 in vec2 vTexCoord;
+in vec4 vNeighborCardinal0;
+in vec4 vNeighborCardinal1;
 out vec4 fragColor;
 
 uniform samplerExternalOES uTexture;
@@ -43,7 +52,7 @@ uniform vec2 uTexelSize;
 // ShadowBoost: vec3(floor, 1.0 / span, 1.5 * percent / 100.0)
 uniform vec3 uShadowCurve;
 
-// Sharpening: 0 = OFF, 1 = CAS, 2 = RCAS
+// Sharpening: 0 = OFF, 1 = CAS, 2 = RCAS, 3 = FSR (EASU + RCAS)
 uniform int uSharpenMode;
 uniform float uSharpenStrength;
 
@@ -53,6 +62,7 @@ uniform float uDebandThreshold;
 uniform int uDebandIterations;
 
 // Color adjustments
+uniform int uColorAdjustActive;
 uniform float uBrightness;
 uniform float uContrast;
 uniform float uSaturation;
@@ -91,11 +101,11 @@ vec3 sampleDeband(vec2 uv, vec3 center) {
     return clamp(acc + dither * 0.5, 0.0, 1.0);
 }
 
-vec3 applyCas(vec2 uv, vec3 e, float strength) {
-    vec3 b = texture(uTexture, uv + vec2(0.0, -uTexelSize.y)).rgb;
-    vec3 d = texture(uTexture, uv + vec2(-uTexelSize.x, 0.0)).rgb;
-    vec3 f = texture(uTexture, uv + vec2(uTexelSize.x, 0.0)).rgb;
-    vec3 h = texture(uTexture, uv + vec2(0.0, uTexelSize.y)).rgb;
+vec3 applyCas(vec3 e, float strength) {
+    vec3 b = texture(uTexture, vNeighborCardinal0.xy).rgb;
+    vec3 d = texture(uTexture, vNeighborCardinal0.zw).rgb;
+    vec3 f = texture(uTexture, vNeighborCardinal1.xy).rgb;
+    vec3 h = texture(uTexture, vNeighborCardinal1.zw).rgb;
 
     vec3 mnRGB = min(min(min(d, e), min(f, b)), h);
     vec3 mxRGB = max(max(max(d, e), max(f, b)), h);
@@ -112,12 +122,7 @@ vec3 applyCas(vec2 uv, vec3 e, float strength) {
     return clamp(outColor, 0.0, 1.0);
 }
 
-vec3 applyRcas(vec2 uv, vec3 e, float strength) {
-    vec3 b = texture(uTexture, uv + vec2(0.0, -uTexelSize.y)).rgb;
-    vec3 d = texture(uTexture, uv + vec2(-uTexelSize.x, 0.0)).rgb;
-    vec3 f = texture(uTexture, uv + vec2(uTexelSize.x, 0.0)).rgb;
-    vec3 h = texture(uTexture, uv + vec2(0.0, uTexelSize.y)).rgb;
-
+vec3 applyRcasFromTaps(vec3 e, vec3 b, vec3 d, vec3 f, vec3 h, float strength) {
     float bL = dot(b, vec3(0.299, 0.587, 0.114));
     float dL = dot(d, vec3(0.299, 0.587, 0.114));
     float eL = dot(e, vec3(0.299, 0.587, 0.114));
@@ -141,6 +146,89 @@ vec3 applyRcas(vec2 uv, vec3 e, float strength) {
 
     vec3 outColor = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
     return clamp(outColor, 0.0, 1.0);
+}
+
+vec3 applyRcas(vec3 e, float strength) {
+    vec3 b = texture(uTexture, vNeighborCardinal0.xy).rgb;
+    vec3 d = texture(uTexture, vNeighborCardinal0.zw).rgb;
+    vec3 f = texture(uTexture, vNeighborCardinal1.xy).rgb;
+    vec3 h = texture(uTexture, vNeighborCardinal1.zw).rgb;
+    return applyRcasFromTaps(e, b, d, f, h, strength);
+}
+
+// Mobile single-pass AMD FidelityFX Super Resolution 1.0 (EASU directional Lanczos2 + RCAS)
+void fsrEasuTap(inout vec3 aC, inout float aW, vec2 off, vec2 dir, vec2 len, float lob, float clp, vec3 c) {
+    vec2 v = vec2(off.x * dir.x + off.y * dir.y, off.x * (-dir.y) + off.y * dir.x);
+    v *= len;
+    float d2 = min(v.x * v.x + v.y * v.y, clp);
+    float wB = 0.4 * d2 - 1.0;
+    float wA = lob * d2 - 1.0;
+    wB *= wB;
+    wA *= wA;
+    wB = 1.5625 * wB - 0.5625;
+    float w = wB * wA;
+    aC += c * w;
+    aW += w;
+}
+
+vec3 applyFsr(vec2 uv, vec3 center, float strength) {
+    vec3 b = texture(uTexture, vNeighborCardinal0.xy).rgb;
+    vec3 d = texture(uTexture, vNeighborCardinal0.zw).rgb;
+    vec3 f = texture(uTexture, vNeighborCardinal1.xy).rgb;
+    vec3 h = texture(uTexture, vNeighborCardinal1.zw).rgb;
+
+    vec3 a = texture(uTexture, uv + vec2(-uTexelSize.x, -uTexelSize.y)).rgb;
+    vec3 c = texture(uTexture, uv + vec2( uTexelSize.x, -uTexelSize.y)).rgb;
+    vec3 g = texture(uTexture, uv + vec2(-uTexelSize.x,  uTexelSize.y)).rgb;
+    vec3 i = texture(uTexture, uv + vec2( uTexelSize.x,  uTexelSize.y)).rgb;
+
+    const vec3 lumaW = vec3(0.299, 0.587, 0.114);
+    float bL = dot(b, lumaW);
+    float dL = dot(d, lumaW);
+    float eL = dot(center, lumaW);
+    float fL = dot(f, lumaW);
+    float hL = dot(h, lumaW);
+
+    float dirX = fL - dL;
+    float dirY = hL - bL;
+    float lenX = clamp(abs(dirX) / max(max(abs(fL - eL), abs(eL - dL)), 1e-4), 0.0, 1.0);
+    float lenY = clamp(abs(dirY) / max(max(abs(hL - eL), abs(eL - bL)), 1e-4), 0.0, 1.0);
+    float len2 = lenX * lenX + lenY * lenY;
+
+    vec2 dir = vec2(dirX, dirY);
+    float dirR = dir.x * dir.x + dir.y * dir.y;
+    if (dirR < 1e-5) {
+        dir = vec2(1.0, 0.0);
+    } else {
+        dir *= inversesqrt(dirR);
+    }
+
+    float stretch = (1.0 / (max(abs(dir.x), abs(dir.y)) + 1e-5));
+    float aniso = clamp(len2 * 0.5, 0.0, 1.0);
+    vec2 len = vec2(1.0 + (stretch - 1.0) * aniso, 1.0 - 0.5 * aniso);
+    float lob = 0.5 + (0.21 - 0.5) * aniso;
+    float clp = 1.0 / lob;
+
+    vec2 pp = fract(uv / max(uTexelSize, vec2(1e-6))) - 0.5;
+    vec3 aC = vec3(0.0);
+    float aW = 0.0;
+    fsrEasuTap(aC, aW, vec2(-1.0, -1.0) - pp, dir, len, lob, clp, a);
+    fsrEasuTap(aC, aW, vec2( 0.0, -1.0) - pp, dir, len, lob, clp, b);
+    fsrEasuTap(aC, aW, vec2( 1.0, -1.0) - pp, dir, len, lob, clp, c);
+    fsrEasuTap(aC, aW, vec2(-1.0,  0.0) - pp, dir, len, lob, clp, d);
+    fsrEasuTap(aC, aW, vec2( 0.0,  0.0) - pp, dir, len, lob, clp, center);
+    fsrEasuTap(aC, aW, vec2( 1.0,  0.0) - pp, dir, len, lob, clp, f);
+    fsrEasuTap(aC, aW, vec2(-1.0,  1.0) - pp, dir, len, lob, clp, g);
+    fsrEasuTap(aC, aW, vec2( 0.0,  1.0) - pp, dir, len, lob, clp, h);
+    fsrEasuTap(aC, aW, vec2( 1.0,  1.0) - pp, dir, len, lob, clp, i);
+
+    vec3 easu = aC / max(aW, 1e-5);
+    vec3 min4 = min(min(b, d), min(f, h));
+    vec3 max4 = max(max(b, d), max(f, h));
+    easu = clamp(easu, min(min4, center), max(max4, center));
+
+    // Follow EASU reconstruction with RCAS crispness pass
+    return applyRcasFromTaps(easu, b, d, f, h, strength);
 }
 
 vec3 applyShadowBoost(vec3 color) {
@@ -188,13 +276,17 @@ void main() {
     }
 
     if (uSharpenMode == 1 && uSharpenStrength > 0.001) {
-        color = applyCas(vTexCoord, color, uSharpenStrength);
+        color = applyCas(color, uSharpenStrength);
     } else if (uSharpenMode == 2 && uSharpenStrength > 0.001) {
-        color = applyRcas(vTexCoord, color, uSharpenStrength);
+        color = applyRcas(color, uSharpenStrength);
+    } else if (uSharpenMode == 3 && uSharpenStrength > 0.001) {
+        color = applyFsr(vTexCoord, color, uSharpenStrength);
     }
 
     color = applyShadowBoost(color);
-    color = applyColorAdjust(color);
+    if (uColorAdjustActive != 0) {
+        color = applyColorAdjust(color);
+    }
 
     fragColor = vec4(color, 1.0);
 }
